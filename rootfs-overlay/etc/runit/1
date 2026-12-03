@@ -49,9 +49,12 @@ echo a51-server > /sys/power/wake_lock 2>/dev/null
 for b in /sys/class/backlight/*/brightness; do echo 0 > "$b" 2>/dev/null; done
 echo 4 > /sys/class/graphics/fb0/blank 2>/dev/null && log "painel desligado (fb0 blank)"
 
-# Bateria: limitar a carga em 85% (batt_full_capacity na Samsung; charging_enabled na Motorola via dash-sensores).
+# Bateria: limitar a carga para uso 24/7 (batt_full_capacity na Samsung; force_demo_mode=80 na Motorola s2mu00x-battery).
+DEMO_MODE=/sys/class/power_supply/battery/device/force_demo_mode
 if [ -e /sys/class/power_supply/battery/batt_full_capacity ]; then
   echo 85 > /sys/class/power_supply/battery/batt_full_capacity 2>/dev/null && log "bateria limitada a 85%"
+elif [ -f "$DEMO_MODE" ]; then
+  echo 80 > "$DEMO_MODE" 2>/dev/null && log "bateria limitada a 80% (force_demo_mode)"
 elif [ -e /sys/class/power_supply/battery/charging_enabled ]; then
   log "bateria: limite de 85% gerenciado via charging_enabled"
 fi
