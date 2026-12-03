@@ -7,6 +7,9 @@ SITE_URL=""
 
 exec 2>&1
 O=/srv/a51-dash/sensores.json; B=/sys/class/power_supply/battery
+DEMO_MODE=$B/device/force_demo_mode
+CHG_WRITABLE=0
+[ -f $B/charging_enabled ] && [ -n "$(find $B/charging_enabled -maxdepth 0 -perm -200 2>/dev/null)" ] && CHG_WRITABLE=1
 i=0; SITE=null
 while true; do
   T=""
@@ -25,10 +28,16 @@ while true; do
   CAP=$(cat $B/capacity 2>/dev/null || echo 0)
   if [ -f $B/batt_full_capacity ]; then
     LIM=$(cat $B/batt_full_capacity 2>/dev/null || echo 85)
-  elif [ -w $B/charging_enabled ]; then
+  elif [ -f "$DEMO_MODE" ]; then
+    LIM=$(cat "$DEMO_MODE" 2>/dev/null || echo 0)
+    if [ "$LIM" = "0" ] || [ -z "$LIM" ]; then
+      { echo 80 > "$DEMO_MODE"; } 2>/dev/null
+      LIM=$(cat "$DEMO_MODE" 2>/dev/null || echo 0)
+    fi
+  elif [ "$CHG_WRITABLE" = 1 ]; then
     LIM=85
-    if [ "$CAP" -ge 85 ]; then echo 0 > $B/charging_enabled 2>/dev/null
-    elif [ "$CAP" -le 75 ]; then echo 1 > $B/charging_enabled 2>/dev/null
+    if [ "$CAP" -ge 85 ]; then { echo 0 > $B/charging_enabled; } 2>/dev/null
+    elif [ "$CAP" -le 75 ]; then { echo 1 > $B/charging_enabled; } 2>/dev/null
     fi
   else
     LIM=0
