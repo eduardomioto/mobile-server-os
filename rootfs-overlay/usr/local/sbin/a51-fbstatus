@@ -1381,13 +1381,14 @@ class NOCUI:
         self.rrect(d, x, y, w, cloud_h, r=24, fill=(10, 16, 30, 255), outline=BORDER_HI, width=2)
         d.text((x + 26, y + 18), "NUVEM & SERVIÇOS EXTERNOS", font=font("bold", 22), fill=SKY)
 
-        # Nós Cloud lidos do Uptime Kuma
+        # Nós Cloud lidos do Uptime Kuma (grid 2x3 = 6 nós)
         cloud_specs = [
             ("AmazingFood Web", "Amplify / CDN", "amplify"),
             ("Supabase DB", "PostgreSQL", "supabase"),
-            ("Typesense US", "13.140.229.22", "typesense search"),
-            ("Contabo VPS 01", "169.58.189.8", "contabo"),
             ("AWS Lightsail", "Chatbot AI", "lightsail"),
+            ("Typesense US", "13.140.229.22", "typesense search"),
+            ("Contabo VPS 01", "169.58.189.8", "contabo vps 01"),
+            ("Contabo VPS 02", "147.93.141.100", "contabo vps 02"),
         ]
         cloud_nodes = []
         for title, sub, kw in cloud_specs:
@@ -1410,20 +1411,18 @@ class NOCUI:
         csw = int(d.textlength(cs_lbl, font=font("bold", 20))) + 28
         self.pill(d, x + w - 24 - csw, y + 14, cs_lbl, cs_col, OK_BG if cs_col == OK else WARN_BG, OK_BD if cs_col == OK else WARN_BD, size=20, px=14, py=5)
 
-        # Linha 1 da Nuvem (2 cards largos)
+        # Grid 2×3 da Nuvem (6 cards)
         cg = 16
-        cw2 = (w - 48 - cg) // 2
-        cy1 = y + 60
-        for i in range(2):
-            cn = cloud_nodes[i]
-            nx = x + 24 + i * (cw2 + cg)
-            self._draw_topo_node(d, nx, cy1, cw2, 128, cn["name"], cn["sub"], cn["ok"], cn["ms"], cn)
-
-        # Linha 2 da Nuvem (3 cards)
         cw3 = (w - 48 - 2 * cg) // 3
-        cy2 = cy1 + 142
+        cy1 = y + 60
         for i in range(3):
-            cn = cloud_nodes[2 + i]
+            cn = cloud_nodes[i]
+            nx = x + 24 + i * (cw3 + cg)
+            self._draw_topo_node(d, nx, cy1, cw3, 130, cn["name"], cn["sub"], cn["ok"], cn["ms"], cn, compact=True)
+
+        cy2 = cy1 + 144
+        for i in range(3):
+            cn = cloud_nodes[3 + i]
             nx = x + 24 + i * (cw3 + cg)
             self._draw_topo_node(d, nx, cy2, cw3, 134, cn["name"], cn["sub"], cn["ok"], cn["ms"], cn, compact=True)
 
