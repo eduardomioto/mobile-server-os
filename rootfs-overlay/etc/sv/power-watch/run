@@ -1,0 +1,5 @@
+#!/bin/sh
+# Daemon 24/7 de detecção e registro de queda de luz e conectividade.
+# Monitora alimentação AC/USB + bateria + ping roteador local + ping DNS externo.
+exec 2>&1
+exec /usr/bin/python3 /usr/local/sbin/a51-power-watch

@@ -28,6 +28,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import socket
 import sqlite3
 import struct
@@ -81,6 +82,8 @@ KUMA_DB_PATH = os.environ.get("FBSTATUS_KUMA_DB", "/home/server/uptime-kuma/data
 SENTINEL_STATE_PATH = os.environ.get("FBSTATUS_SENTINEL", "/home/server/.cache/amz-sentinel-state.json")
 MAC_STATUS_URL = os.environ.get("FBSTATUS_MAC_URL", "http://127.0.0.1:8765/api/status")
 MAC_STATUS_CACHE = os.environ.get("FBSTATUS_MAC_CACHE", "/home/server/.cache/amz-status-dashboard.json")
+POWER_WATCH_STATE = os.environ.get("FBSTATUS_POWER_WATCH", "/var/lib/a51-power-watch/state.json")
+POWER_WATCH_PID_FILE = "/etc/service-native/power-watch/supervise/pid"
 SERVICE_DIR = "/etc/service-native"
 LOG_ROOT = "/var/log/a51"
 
@@ -135,6 +138,15 @@ def fmt_utc_local(ts_str):
         return dt.astimezone().strftime("%d/%m %H:%M:%S")
     except Exception:
         return ts_str[:19]
+
+
+def fmt_br_dt(ts_str):
+    if not ts_str or len(ts_str) < 16:
+        return ts_str or "--"
+    try:
+        return f"{ts_str[8:10]}/{ts_str[5:7]} {ts_str[11:16]}"
+    except Exception:
+        return ts_str
 
 
 def fmt_duration(sec):
@@ -517,6 +529,28 @@ class DataCollector:
         self._cached_mac_ts = now
         return res
 
+    def power_watch(self):
+        if not os.path.isfile(POWER_WATCH_STATE):
+            return {"present": False, "confirmed_state": "NORMAL", "recent_events": [], "stats": {}, "lan_nodes": []}
+        try:
+            with open(POWER_WATCH_STATE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            raw["present"] = True
+            return raw
+        except Exception:
+            return {"present": False, "confirmed_state": "NORMAL", "recent_events": [], "stats": {}, "lan_nodes": []}
+
+    def trigger_power_probe(self):
+        try:
+            if os.path.isfile(POWER_WATCH_PID_FILE):
+                with open(POWER_WATCH_PID_FILE, "r", encoding="utf-8") as f:
+                    pid = int(f.read().strip())
+                os.kill(pid, signal.SIGUSR1)
+                return True
+        except Exception:
+            pass
+        return False
+
     def collect(self, force_mac=False):
         sen = self.sensores()
         return {
@@ -535,6 +569,7 @@ class DataCollector:
             "sentinel": self.sentinel(),
             "kuma": self.kuma(),
             "mac": self.mac_status(force=force_mac),
+            "pw": self.power_watch(),
         }
 
 
@@ -611,9 +646,11 @@ class NOCUI:
         # Estado de navegação
         self.active_tab = "geral"
         self.health_page = 0
-        self.svc_filter = "all"   # all | app | sistema | err
+        self.rede_view = "topology"  # topology | power_log
+        self.rede_page = 0
+        self.svc_filter = "all"      # all | app | sistema | err
         self.svc_page = 0
-        self.mac_view = "tasks"   # tasks | watchdog
+        self.mac_view = "tasks"      # tasks | watchdog
         self.mac_page = 0
         self.auto_rotate = False
         self.auto_rotate_sec = 15
@@ -627,6 +664,7 @@ class NOCUI:
         tabs = [{"id": "geral", "label": "Geral"}]
         if data["kuma"]["present"] or data["sentinel"]["present"]:
             tabs.append({"id": "saude", "label": "Saúde"})
+        tabs.append({"id": "rede", "label": "Rede"})
         tabs.append({"id": "servicos", "label": "Serviços"})
         if data["mac"]["present"]:
             tabs.append({"id": "tarefas", "label": "Tarefas"})
@@ -679,6 +717,15 @@ class NOCUI:
                 (cx + 2, cy + 16), (cx + 10, cy - 6), (cx + 15, cy + 2), (cx + 24, cy + 2),
             ]
             d.line(pts, fill=color, width=5, joint="curve")
+        elif kind == "rede":
+            # Topologia (hub central ligado a 3 nós)
+            d.line([(cx, cy - 16), (cx, cy + 2)], fill=color, width=4)
+            d.line([(cx - 18, cy + 2), (cx + 18, cy + 2)], fill=color, width=4)
+            d.line([(cx - 18, cy + 2), (cx - 18, cy + 14)], fill=color, width=4)
+            d.line([(cx + 18, cy + 2), (cx + 18, cy + 14)], fill=color, width=4)
+            d.ellipse([cx - 7, cy - 22, cx + 7, cy - 8], fill=color)
+            d.ellipse([cx - 24, cy + 10, cx - 12, cy + 22], fill=color)
+            d.ellipse([cx + 12, cy + 10, cx + 24, cy + 22], fill=color)
         elif kind == "servicos":
             # 3 stacked server bars
             for off in (-14, 0, 14):
@@ -697,8 +744,11 @@ class NOCUI:
         kuma = data["kuma"]
         sen_alerts = data["sentinel"]["alerts"]
         svc_err = sum(1 for s in data["services"] if not s["ok"])
-        has_crit = kuma["down"] > 0 or svc_err > 0 or any(a["sev"] == "crit" for a in sen_alerts)
-        has_warn = (not has_crit) and (len(sen_alerts) > 0 or data["bat"].get("status") == "Discharging")
+        pw_state = data["pw"].get("confirmed_state", "NORMAL")
+        pw_crit = pw_state in ("POWER_OUTAGE", "POWER_OUTAGE_NO_NET", "LAN_DOWN")
+        pw_warn = pw_state in ("BATTERY_ONLY", "INTERNET_DOWN")
+        has_crit = pw_crit or kuma["down"] > 0 or svc_err > 0 or any(a["sev"] == "crit" for a in sen_alerts)
+        has_warn = (not has_crit) and (pw_warn or len(sen_alerts) > 0 or data["bat"].get("status") == "Discharging")
 
         dot_c = BAD if has_crit else (WARN if has_warn else OK)
         d.ellipse([158, y + 12, 180, y + 34], fill=dot_c)
@@ -744,8 +794,16 @@ class NOCUI:
             else:
                 mac_warn = sum(1 for a in data["mac"]["watchdog_alerts"] if a["sev"] in ("crit", "warn"))
 
+        pw_state = data["pw"].get("confirmed_state", "NORMAL")
+        rede_bad = pw_state in ("POWER_OUTAGE", "POWER_OUTAGE_NO_NET", "LAN_DOWN")
+        rede_warn = pw_state in ("BATTERY_ONLY", "INTERNET_DOWN")
+        lan_down = sum(1 for n in data["pw"].get("lan_nodes", []) if not n.get("ok"))
+        rede_cnt = (1 if (rede_bad or rede_warn) else 0) + lan_down
+        rede_col = BAD if (rede_bad or lan_down > 0) else (WARN if rede_warn else None)
+
         badges = {
             "saude": (saude_badge, BAD if saude_badge > 0 else None),
+            "rede": (rede_cnt, rede_col),
             "servicos": (svc_err, BAD if svc_err > 0 else None),
             "tarefas": (mac_warn, BAD if (data["mac"]["present"] and not data["mac"]["online"]) else (WARN if mac_warn > 0 else None)),
         }
@@ -773,7 +831,7 @@ class NOCUI:
             lb_col = TXT if active else TXT_SEC
             self.draw_icon(d, tid, cx, ty0 + 52, ic_col)
 
-            f_lbl = font("bold", 24)
+            f_lbl = font("bold", 22 if n >= 5 else 24)
             lw = d.textlength(tab["label"], font=f_lbl)
             d.text((cx - lw / 2, ty0 + 96), tab["label"], font=f_lbl, fill=lb_col)
 
@@ -818,12 +876,18 @@ class NOCUI:
 
         down_monitors = [m for m in kuma["monitors"] if m["status"] == 0]
         crit_sen = [a for a in sen if a["sev"] == "crit"]
-        is_bad = len(down_monitors) > 0 or svc_err > 0 or len(crit_sen) > 0 or (mac["present"] and not mac["online"])
-        is_warn = (not is_bad) and (len(sen) > 0 or bat.get("status") == "Discharging")
+        pw_st = data["pw"].get("confirmed_state", "NORMAL")
+        pw_bad = pw_st in ("POWER_OUTAGE", "POWER_OUTAGE_NO_NET", "LAN_DOWN")
+        pw_warn = pw_st in ("BATTERY_ONLY", "INTERNET_DOWN")
+        is_bad = pw_bad or len(down_monitors) > 0 or svc_err > 0 or len(crit_sen) > 0 or (mac["present"] and not mac["online"])
+        is_warn = (not is_bad) and (pw_warn or len(sen) > 0 or bat.get("status") == "Discharging")
 
         # 1. Hero Health Banner
         banner_h = 250 if (is_bad or is_warn) else 196
-        if is_bad:
+        if pw_st in ("POWER_OUTAGE", "POWER_OUTAGE_NO_NET"):
+            b_bg, b_bd, b_fg = BAD_BG, BAD_BD, BAD
+            headline = "QUEDA DE LUZ CONFIRMADA!"
+        elif is_bad:
             b_bg, b_bd, b_fg = BAD_BG, BAD_BD, BAD
             n_down = len(down_monitors) + svc_err
             if n_down == 1:
@@ -915,15 +979,26 @@ class NOCUI:
         else:
             self._draw_kpi_tile(d, x, y, tw, th, "UPTIME", fmt_duration(data["uptime_s"]), f"Kernel {data['kernel'][:12]}", SKY, (None, None))
 
-        # Tile 4: Bateria & Energia
+        # Tile 4: Bateria & Energia (toca para abrir Registro de Energia na aba Rede)
         bpct = bat.get("pct", 0)
         bst = bat.get("status", "Unknown")
         blim = bat.get("limite", 0)
         bc = bat.get("c", 0)
-        b_col = BAD if (bst == "Discharging" and bpct < 60) else (WARN if bst == "Discharging" else OK)
-        st_pt = {"Charging": "Carregando", "Not charging": "Em proteção", "Full": "Completa", "Discharging": "Na bateria!"}.get(bst, bst)
-        b_sub = f"{st_pt}  •  {bc}°C" + (f"  •  Lim {blim}%" if blim else "")
-        self._draw_kpi_tile(d, x + tw + gap, y, tw, th, "ENERGIA / BATERIA", f"{bpct}%", b_sub, b_col, (None, None))
+        pw_st = data["pw"].get("confirmed_state", "NORMAL")
+        if pw_st in ("POWER_OUTAGE", "POWER_OUTAGE_NO_NET"):
+            b_col = BAD
+            b_val = f"SEM LUZ ({bpct}%)"
+            b_sub = "Queda de luz confirmada!"
+        elif pw_st == "BATTERY_ONLY":
+            b_col = WARN
+            b_val = f"BATERIA {bpct}%"
+            b_sub = "Tomada OFF • Roteador ON"
+        else:
+            b_col = BAD if (bst == "Discharging" and bpct < 60) else (WARN if bst == "Discharging" else OK)
+            b_val = f"{bpct}%"
+            st_pt = {"Charging": "Carregando", "Not charging": "Em proteção", "Full": "Completa", "Discharging": "Na bateria!"}.get(bst, bst)
+            b_sub = f"{st_pt}  •  {bc}°C" + (f"  •  Lim {blim}%" if blim else "")
+        self._draw_kpi_tile(d, x + tw + gap, y, tw, th, "ENERGIA / BATERIA", b_val, b_sub, b_col, ("tab_rede_log", None))
 
         y += th + 26
 
@@ -1209,6 +1284,486 @@ class NOCUI:
             self._draw_pager(d, x, py, w, self.health_page, total_pages, "health_page", "Toque num monitor para detalhes")
         else:
             d.text((x + 12, py + 18), "Toque em qualquer monitor para ver detalhes do último check", font=font("reg", 22), fill=TXT_MUT)
+
+    # -----------------------------------------------------------------------
+    # ABA 3: REDE (Topologia de Rede ao Vivo + Registro de Quedas de Luz)
+    # -----------------------------------------------------------------------
+    def _find_kuma_monitor(self, data, keyword):
+        kw = keyword.lower()
+        for m in data["kuma"].get("monitors", []):
+            if kw in m["name"].lower():
+                return m
+        return None
+
+    def draw_tab_rede(self, d, data, top_y, bottom_y):
+        x = self.pad
+        w = self.cw
+        y = top_y
+
+        pw = data["pw"]
+        pw_state = pw.get("confirmed_state", "NORMAL")
+        pwr = pw.get("power") or {}
+        router = pw.get("router") or {"ip": "192.168.3.1", "ok": True, "ms": None, "wifi_dbm": None}
+        dns = pw.get("dns") or {"ok": True, "targets": {}}
+        stats = pw.get("stats") or {}
+        events = pw.get("recent_events") or []
+        net = data["net"]
+
+        # 1. Banner de Energia & Conectividade (topo)
+        st_map = {
+            "NORMAL": ("ENERGIA & REDE: NORMAL", OK, OK_BG, OK_BD),
+            "POWER_OUTAGE": ("QUEDA DE LUZ CONFIRMADA!", BAD, BAD_BG, BAD_BD),
+            "POWER_OUTAGE_NO_NET": ("QUEDA DE LUZ / SEM INTERNET", BAD, BAD_BG, BAD_BD),
+            "BATTERY_ONLY": ("MODO BATERIA (TOMADA OFF)", WARN, WARN_BG, WARN_BD),
+            "INTERNET_DOWN": ("SEM INTERNET (DNS EXTERNO OFF)", WARN, WARN_BG, WARN_BD),
+            "LAN_DOWN": ("ROTEADOR / WI-FI INACESSÍVEL", BAD, BAD_BG, BAD_BD),
+        }
+        headline, h_fg, h_bg, h_bd = st_map.get(pw_state, ("ENERGIA & REDE", SKY, CARD, BORDER))
+
+        ban_h = 136
+        self.rrect(d, x, y, w, ban_h, r=24, fill=h_bg, outline=h_bd, width=3)
+        d.rounded_rectangle([x + 12, y + 20, x + 22, y + ban_h - 20], radius=5, fill=h_fg)
+        d.text((x + 42, y + 22), trunc(d, headline, font("bold", 30), w - 250), font=font("bold", 30), fill=h_fg)
+
+        # Linha de evidência dos 3 sinais (Bateria + Roteador + DNS)
+        bat_pct = pwr.get("bat_pct", data["bat"].get("pct", 0))
+        ext_txt = "BATERIA" if pwr.get("on_battery") else "AC ON"
+        rot_txt = f"Rot {router['ms']}ms" if router.get("ok") and router.get("ms") is not None else ("Rot OK" if router.get("ok") else "Rot OFF")
+        dns_targets = dns.get("targets") or {}
+        dns_ok_ms = [v.get("ms") for v in dns_targets.values() if v.get("ok") and v.get("ms") is not None]
+        dns_txt = f"DNS {min(dns_ok_ms):.0f}ms" if dns_ok_ms else ("DNS OK" if dns.get("ok") else "DNS OFF")
+        sub_ev = f"{ext_txt} ({bat_pct}%)  •  {rot_txt}  •  {dns_txt}"
+        d.text((x + 42, y + 74), trunc(d, sub_ev, font("mono", 23), w - 250), font=font("mono", 23), fill=TXT)
+
+        # Pill de contagem de quedas à direita (clicável -> abre Registro)
+        n_out = int(stats.get("total_outages", 0))
+        o_lbl = f"{n_out} queda" if n_out == 1 else f"{n_out} quedas"
+        o_fg = BAD if n_out > 0 else OK
+        o_bg = BAD_BG if n_out > 0 else SURFACE
+        o_bd = BAD_BD if n_out > 0 else OK_BD
+        ow = int(d.textlength(o_lbl, font=font("bold", 22))) + 32
+        self.pill(d, x + w - 24 - ow, y + 44, o_lbl, o_fg, o_bg, o_bd, size=22, px=16, py=8)
+        self.hit(x + w - 34 - ow, y + 20, x + w - 10, y + ban_h - 10, "rede_view", "power_log")
+
+        y += ban_h + 16
+
+        # 2. Toggle Sub-view: [ Topologia de Rede ] [ Registro de Energia (N) ]
+        half = (w - 16) // 2
+        self._touch_btn(
+            d, x, y, half, 64, "Topologia de Rede", "rede_view", "topology",
+            bg=SKY_BG if self.rede_view == "topology" else SURFACE,
+            bd=SKY_BD if self.rede_view == "topology" else BORDER,
+            fg=SKY if self.rede_view == "topology" else TXT_SEC,
+            size=24,
+        )
+        log_lbl = f"Registro de Energia ({len(events)})"
+        log_act = self.rede_view == "power_log"
+        self._touch_btn(
+            d, x + half + 16, y, half, 64, log_lbl, "rede_view", "power_log",
+            bg=WARN_BG if (log_act and n_out > 0) else (SKY_BG if log_act else SURFACE),
+            bd=WARN_BD if (n_out > 0) else (SKY_BD if log_act else BORDER),
+            fg=WARN if (n_out > 0) else (SKY if log_act else TXT_SEC),
+            size=24,
+        )
+        y += 80
+
+        if self.rede_view == "power_log":
+            self._draw_rede_power_log(d, data, x, y, w, bottom_y)
+            return
+
+        # -------------------------------------------------------------------
+        # SUB-VIEW: TOPOLOGIA VISUAL DE REDE (3 CAMADAS: NUVEM → ROTEADOR → LAN)
+        # -------------------------------------------------------------------
+        cx_mid = x + w // 2
+
+        # === ZONA 1: NUVEM & SERVIÇOS EXTERNOS ===
+        cloud_h = 520
+        self.rrect(d, x, y, w, cloud_h, r=24, fill=(10, 16, 30, 255), outline=BORDER_HI, width=2)
+        d.text((x + 26, y + 18), "NUVEM & SERVIÇOS EXTERNOS", font=font("bold", 22), fill=SKY)
+
+        # Nós Cloud lidos do Uptime Kuma
+        cloud_specs = [
+            ("AmazingFood Web", "Amplify / CDN", "amplify"),
+            ("Supabase DB", "PostgreSQL", "supabase"),
+            ("Typesense US", "13.140.229.22", "typesense search"),
+            ("Contabo VPS 01", "169.58.189.8", "contabo"),
+            ("AWS Lightsail", "Chatbot AI", "lightsail"),
+        ]
+        cloud_nodes = []
+        for title, sub, kw in cloud_specs:
+            km = self._find_kuma_monitor(data, kw)
+            if km:
+                ok = km["status"] == 1
+                ms = km["ping"]
+                msg = km["msg"]
+                u24 = km["uptime24"]
+            else:
+                ok = True
+                ms = None
+                msg = ""
+                u24 = None
+            cloud_nodes.append({"name": title, "sub": sub, "ok": ok, "ms": ms, "msg": msg, "u24": u24, "zone": "Nuvem"})
+
+        c_up = sum(1 for c in cloud_nodes if c["ok"])
+        cs_lbl = f"{c_up}/{len(cloud_nodes)} UP"
+        cs_col = OK if c_up == len(cloud_nodes) else WARN
+        csw = int(d.textlength(cs_lbl, font=font("bold", 20))) + 28
+        self.pill(d, x + w - 24 - csw, y + 14, cs_lbl, cs_col, OK_BG if cs_col == OK else WARN_BG, OK_BD if cs_col == OK else WARN_BD, size=20, px=14, py=5)
+
+        # Linha 1 da Nuvem (2 cards largos)
+        cg = 16
+        cw2 = (w - 48 - cg) // 2
+        cy1 = y + 60
+        for i in range(2):
+            cn = cloud_nodes[i]
+            nx = x + 24 + i * (cw2 + cg)
+            self._draw_topo_node(d, nx, cy1, cw2, 128, cn["name"], cn["sub"], cn["ok"], cn["ms"], cn)
+
+        # Linha 2 da Nuvem (3 cards)
+        cw3 = (w - 48 - 2 * cg) // 3
+        cy2 = cy1 + 142
+        for i in range(3):
+            cn = cloud_nodes[2 + i]
+            nx = x + 24 + i * (cw3 + cg)
+            self._draw_topo_node(d, nx, cy2, cw3, 134, cn["name"], cn["sub"], cn["ok"], cn["ms"], cn, compact=True)
+
+        # Gateway DNS Externo (1.1.1.1 / 8.8.8.8) dentro da base da Nuvem
+        gy = cy2 + 150
+        gh = 114
+        dns_ok = bool(dns.get("ok", True))
+        self.rrect(d, x + 24, gy, w - 48, gh, r=18, fill=OK_BG if dns_ok else BAD_BG, outline=OK_BD if dns_ok else BAD_BD, width=2)
+        d.text((x + 46, gy + 14), "DNS EXTERNO / SAÍDA INTERNET", font=font("bold", 21), fill=OK if dns_ok else BAD)
+
+        t1 = dns_targets.get("1.1.1.1") or {"ok": dns_ok, "ms": None}
+        t2 = dns_targets.get("8.8.8.8") or {"ok": dns_ok, "ms": None}
+        t1_s = f"Cloudflare 1.1.1.1: {t1['ms']} ms" if t1.get("ok") and t1.get("ms") is not None else ("1.1.1.1: OK" if t1.get("ok") else "1.1.1.1: SEM RESPOSTA")
+        t2_s = f"Google 8.8.8.8: {t2['ms']} ms" if t2.get("ok") and t2.get("ms") is not None else ("8.8.8.8: OK" if t2.get("ok") else "8.8.8.8: SEM RESPOSTA")
+        d.text((x + 46, gy + 54), t1_s, font=font("mono", 22), fill=OK if t1.get("ok") else BAD)
+        t2w = d.textlength(t2_s, font=font("mono", 22))
+        d.text((x + w - 46 - t2w, gy + 54), t2_s, font=font("mono", 22), fill=OK if t2.get("ok") else BAD)
+
+        self.hit(x + 24, gy, x + w - 24, gy + gh, "modal_node", {
+            "name": "DNS Externo (Internet)",
+            "ip": "1.1.1.1 / 8.8.8.8",
+            "ok": dns_ok,
+            "ms": min(dns_ok_ms) if dns_ok_ms else None,
+            "role": "Validação contínua de saída para Internet",
+            "detail": f"{t1_s}  |  {t2_s}",
+        })
+
+        # === LINK VERTICAL WAN (Nuvem ↔ Roteador) ===
+        wan_y0 = y + cloud_h
+        wan_y1 = wan_y0 + 78
+        wan_col = OK if (dns_ok and router.get("ok")) else BAD
+        d.line([(cx_mid, wan_y0), (cx_mid, wan_y1)], fill=wan_col, width=6)
+        d.ellipse([cx_mid - 8, wan_y0 - 4, cx_mid + 8, wan_y0 + 12], fill=wan_col)
+        d.ellipse([cx_mid - 8, wan_y1 - 12, cx_mid + 8, wan_y1 + 4], fill=wan_col)
+
+        wan_txt = f"WAN OK • {min(dns_ok_ms):.0f} ms" if (dns_ok and dns_ok_ms) else ("WAN OK" if dns_ok else "WAN OFFLINE")
+        ww = int(d.textlength(wan_txt, font=font("bold", 20))) + 32
+        self.pill(d, cx_mid - ww // 2, wan_y0 + 20, wan_txt, wan_col, OK_BG if wan_col == OK else BAD_BG, wan_col, size=20, px=16, py=5)
+
+        # === ZONA 2: REDE LOCAL LAN (192.168.3.0/24) ===
+        lan_y = wan_y1
+        lan_h = 776
+        self.rrect(d, x, lan_y, w, lan_h, r=24, fill=(10, 16, 30, 255), outline=BORDER_HI, width=2)
+        d.text((x + 26, lan_y + 18), "REDE LOCAL LAN  •  192.168.3.0/24", font=font("bold", 22), fill=SKY)
+
+        # Nó Roteador (topo central da LAN)
+        rt_y = lan_y + 58
+        rt_h = 136
+        rt_ok = bool(router.get("ok", False))
+        rt_bg = CARD if rt_ok else BAD_BG
+        rt_bd = OK_BD if rt_ok else BAD_BD
+        self.rrect(d, x + 40, rt_y, w - 80, rt_h, r=22, fill=rt_bg, outline=rt_bd, width=3)
+        d.rounded_rectangle([x + 42, rt_y + 18, x + 52, rt_y + rt_h - 18], radius=5, fill=OK if rt_ok else BAD)
+        d.text((x + 74, rt_y + 20), "ROTEADOR LOCAL / GATEWAY", font=font("bold", 28), fill=TXT)
+
+        sig_txt = f"  •  Sinal {router['wifi_dbm']} dBm" if router.get("wifi_dbm") is not None else ""
+        rt_sub = f"IP {router.get('ip', '192.168.3.1')}  •  Wi-Fi {net['ssid']}{sig_txt}"
+        d.text((x + 74, rt_y + 68), trunc(d, rt_sub, font("mono", 22), w - 360), font=font("mono", 22), fill=TXT_SEC)
+
+        rt_badge = f"OK • {router['ms']} ms" if (rt_ok and router.get("ms") is not None) else ("ONLINE" if rt_ok else "OFFLINE")
+        rbw = int(d.textlength(rt_badge, font=font("bold", 22))) + 32
+        self.pill(d, x + w - 64 - rbw, rt_y + 44, rt_badge, OK if rt_ok else BAD, OK_BG if rt_ok else BAD_BG, OK_BD if rt_ok else BAD_BD, size=22, px=16, py=8)
+        self.hit(x + 40, rt_y, x + w - 40, rt_y + rt_h, "modal_node", {
+            "name": "Roteador Local / Gateway",
+            "ip": router.get("ip", "192.168.3.1"),
+            "ok": rt_ok,
+            "ms": router.get("ms"),
+            "role": f"Gateway padrão LAN (SSID {net['ssid']})",
+            "detail": f"Interface {router.get('iface', 'wlan0')}{sig_txt} • Usado para confirmar queda de energia",
+        })
+
+        # Barramento ortogonal conectando Roteador → 3 Nós Locais
+        bus_top = rt_y + rt_h
+        bus_mid = bus_top + 42
+        nodes_y = bus_mid + 44
+
+        lan_peers = {p["id"]: p for p in pw.get("lan_nodes", [])}
+        mac_p = lan_peers.get("mac_mini") or {"name": "Mac mini M4", "ip": "192.168.3.102", "ok": data["mac"].get("online", True), "ms": None, "role": "IA · Triagem · Scraper"}
+        pc_p = lan_peers.get("pc_linux") or {"name": "Workstation PC", "ip": "192.168.3.96", "ok": True, "ms": None, "role": "SMB Fotos · Triage DB"}
+
+        col_w = (w - 48 - 2 * cg) // 3
+        x_mac = x + 24
+        x_kane = x_mac + col_w + cg
+        x_pc = x_kane + col_w + cg
+        cx_mac = x_mac + col_w // 2
+        cx_kane = x_kane + col_w // 2
+        cx_pc = x_pc + col_w // 2
+
+        bus_col = OK if rt_ok else BAD
+        d.line([(cx_kane, bus_top), (cx_kane, bus_mid)], fill=bus_col, width=5)
+        d.line([(cx_mac, bus_mid), (cx_pc, bus_mid)], fill=bus_col, width=5)
+
+        for cx_n, is_up in [(cx_mac, mac_p.get("ok")), (cx_kane, rt_ok), (cx_pc, pc_p.get("ok"))]:
+            lc = OK if (rt_ok and is_up) else BAD
+            d.line([(cx_n, bus_mid), (cx_n, nodes_y)], fill=lc, width=5)
+            d.ellipse([cx_n - 7, nodes_y - 10, cx_n + 7, nodes_y + 4], fill=lc)
+
+        # 3 Cards dos Nós Locais (h = 352)
+        node_h = 352
+
+        # 1) Mac mini M4
+        m_ok = bool(mac_p.get("ok"))
+        m_run = sum(1 for t in data["mac"].get("tasks", []) if t["status"] == "running") if data["mac"].get("present") else 0
+        self._draw_lan_node_card(
+            d, x_mac, nodes_y, col_w, node_h,
+            title="Mac mini M4",
+            badge="ONLINE" if m_ok else "OFFLINE",
+            badge_col=OK if m_ok else BAD,
+            ip=mac_p.get("ip", "192.168.3.102"),
+            rtt=f"{mac_p['ms']} ms" if m_ok and mac_p.get("ms") is not None else ("OK" if m_ok else "OFF"),
+            lines=["IA • Triagem", "Scraper :8765", f"{m_run} tarefas RUN" if data["mac"].get("present") else "Nó LAN"],
+            highlight=False,
+            modal_payload={"name": "Mac mini M4", "ip": mac_p.get("ip"), "ok": m_ok, "ms": mac_p.get("ms"), "role": mac_p.get("role"), "detail": f"Espelho :8765 {'online' if data['mac'].get('online') else 'offline'} • {m_run} tarefas em execução"},
+        )
+
+        # 2) kane-server (ESTE NÓ — destaque SKY)
+        k_bat_bad = bool(pwr.get("on_battery"))
+        k_badge = "BATERIA!" if k_bat_bad else "ESTE NÓ"
+        k_bcol = BAD if k_bat_bad else SKY
+        self._draw_lan_node_card(
+            d, x_kane, nodes_y, col_w, node_h,
+            title="kane-server",
+            badge=k_badge,
+            badge_col=k_bcol,
+            ip=net["wlan_ip"],
+            rtt=f"Bat {bat_pct}%",
+            lines=["NOC • No-Break", "DNS :53 • Proxy", f"Kuma • {len(data['services'])} svcs"],
+            highlight=True,
+            modal_payload={"name": "kane-server (Motorola One Vision)", "ip": net["wlan_ip"], "ok": True, "ms": 0.0, "role": "NOC 24/7, No-Break, DNS local, Nginx, Uptime Kuma", "detail": f"Tailscale: {net['tailscale_ip'] or '--'} • Alimentação: {'Bateria' if k_bat_bad else 'Tomada AC'} ({bat_pct}%)"},
+        )
+
+        # 3) Workstation PC
+        p_ok = bool(pc_p.get("ok"))
+        self._draw_lan_node_card(
+            d, x_pc, nodes_y, col_w, node_h,
+            title="Workstation PC",
+            badge="ONLINE" if p_ok else "OFFLINE",
+            badge_col=OK if p_ok else BAD,
+            ip=pc_p.get("ip", "192.168.3.96"),
+            rtt=f"{pc_p['ms']} ms" if p_ok and pc_p.get("ms") is not None else ("OK" if p_ok else "OFF"),
+            lines=["Ubuntu • RTX", "SMB Fotos", "DB :5440 (túnel)"],
+            highlight=False,
+            modal_payload={"name": "Workstation PC (LOCAL_PC_MS_01)", "ip": pc_p.get("ip"), "ok": p_ok, "ms": pc_p.get("ms"), "role": pc_p.get("role"), "detail": "Conectado ao kane via SSHFS somente-leitura e túnel local :5440"},
+        )
+
+        # Faixa Tailscale & DNS Local na base da LAN
+        ts_y = nodes_y + node_h + 22
+        self.rrect(d, x + 24, ts_y, w - 48, 88, r=18, fill=SURFACE, outline=BORDER, width=1)
+        ts_ip = net["tailscale_ip"] or "--"
+        d.text((x + 44, ts_y + 14), "OVERLAY & SERVIÇOS DE BORDA", font=font("bold", 19), fill=SKY)
+        d.text((x + 44, ts_y + 44), trunc(d, f"Tailscale: {ts_ip}  •  DNS: *.local.amazingfood.ai  •  Túnel PC: :5440", font("mono", 20), w - 108), font=font("mono", 20), fill=TXT)
+
+        # === CARD RODAPÉ: RESUMO DE QUEDAS DE LUZ + BOTÃO VERIFICAR ===
+        log_y = lan_y + lan_h + 18
+        log_h = max(160, bottom_y - log_y - 12)
+        self.rrect(d, x, log_y, w, log_h, r=24, fill=CARD, outline=BORDER_HI, width=2)
+        d.text((x + 26, log_y + 22), "DETECTOR DE QUEDA DE LUZ (24/7)", font=font("bold", 24), fill=SKY)
+        self._touch_btn(d, x + w - 252, log_y + 14, 228, 56, "Sondar agora", "probe_power", None, bg=OK_BG, bd=OK_BD, fg=OK, size=22)
+
+        if events:
+            ey = log_y + 84
+            for ev in events[:2]:
+                etype = ev.get("type", "")
+                efg = BAD if "OUTAGE" in etype or etype == "LAN_DOWN" else WARN
+                ebg = BAD_BG if efg == BAD else WARN_BG
+                elbl = {"POWER_OUTAGE": "QUEDA LUZ", "POWER_OUTAGE_NO_NET": "QUEDA LUZ", "BATTERY_ONLY": "TOMADA OFF", "INTERNET_DOWN": "SEM NET", "LAN_DOWN": "LAN OFF"}.get(etype, etype)
+                self.pill(d, x + 26, ey, elbl, efg, ebg, efg, size=18, px=12, py=5)
+                st_t = fmt_br_dt(ev.get("start_time"))
+                dur_t = fmt_duration(ev.get("duration_s")) if ev.get("duration_s") is not None else "em andamento"
+                desc = f"{st_t} ({dur_t})  •  Bat {ev.get('bat_start_pct', '?')}%→{ev.get('bat_end_pct', ev.get('bat_current_pct', '?'))}%"
+                d.text((x + 206, ey + 5), trunc(d, desc, font("mono", 21), w - 236), font=font("mono", 21), fill=TXT)
+                ey += 48
+            self.hit(x, log_y + 76, x + w, log_y + log_h, "rede_view", "power_log")
+        else:
+            since = fmt_br_dt(stats.get("monitoring_since"))
+            d.text((x + 26, log_y + 86), f"Nenhuma queda de luz registrada desde {since}", font=font("bold", 24), fill=OK)
+            d.text((x + 26, log_y + 124), "Critério: modo bateria + ping roteador + ping DNS externo (salvo em disco)", font=font("reg", 21), fill=TXT_SEC)
+            self.hit(x, log_y + 76, x + w, log_y + log_h, "rede_view", "power_log")
+
+    def _draw_topo_node(self, d, x, y, w, h, title, sub, ok, ms, modal_data, compact=False):
+        bg = CARD if ok else BAD_BG
+        bd = BORDER_HI if ok else BAD_BD
+        col = OK if ok else BAD
+        self.rrect(d, x, y, w, h, r=18, fill=bg, outline=bd, width=2)
+        d.rounded_rectangle([x + 2, y + 16, x + 10, y + h - 16], radius=4, fill=col)
+
+        d.text((x + 22, y + 16), trunc(d, title, font("bold", 23 if compact else 25), w - 34), font=font("bold", 23 if compact else 25), fill=TXT)
+        d.text((x + 22, y + 50), trunc(d, sub, font("mono", 19 if compact else 21), w - 34), font=font("mono", 19 if compact else 21), fill=TXT_SEC)
+
+        st_txt = f"UP • {ms} ms" if (ok and ms is not None) else ("UP" if ok else "DOWN")
+        self.pill(d, x + 22, y + h - 46, st_txt, col, OK_BG if ok else (70, 16, 22, 255), col, size=18, px=12, py=4)
+        self.hit(x, y, x + w, y + h, "modal_node", {
+            "name": title,
+            "ip": sub,
+            "ok": ok,
+            "ms": ms,
+            "role": "Serviço Cloud monitorado pelo Uptime Kuma",
+            "detail": modal_data.get("msg") or (f"Uptime 24h: {modal_data['u24']:.1f}%" if modal_data.get("u24") is not None else "OK"),
+        })
+
+    def _draw_lan_node_card(self, d, x, y, w, h, title, badge, badge_col, ip, rtt, lines, highlight=False, modal_payload=None):
+        bg = (14, 28, 48, 255) if highlight else (CARD if badge_col != BAD else BAD_BG)
+        bd = SKY if highlight else (BORDER_HI if badge_col != BAD else BAD_BD)
+        self.rrect(d, x, y, w, h, r=20, fill=bg, outline=bd, width=3 if highlight else 2)
+
+        # Badge topo
+        b_bg = SKY_BG if badge_col == SKY else (OK_BG if badge_col == OK else BAD_BG)
+        self.pill(d, x + 18, y + 18, badge, badge_col, b_bg, badge_col, size=18, px=12, py=4)
+        # RTT à direita no topo
+        rw = d.textlength(rtt, font=font("mbold", 19))
+        d.text((x + w - 16 - rw, y + 23), rtt, font=font("mbold", 19), fill=badge_col)
+
+        d.text((x + 18, y + 72), trunc(d, title, font("bold", 26), w - 34), font=font("bold", 26), fill=TXT)
+        d.text((x + 18, y + 112), trunc(d, ip, font("mono", 22), w - 34), font=font("mono", 22), fill=SKY if highlight else TXT_SEC)
+
+        d.line([(x + 18, y + 154), (x + w - 18, y + 154)], fill=BORDER, width=1)
+        ly = y + 174
+        for ln in lines:
+            d.text((x + 18, ly), trunc(d, ln, font("reg", 22), w - 34), font=font("reg", 22), fill=TXT_SEC)
+            ly += 48
+
+        if modal_payload:
+            self.hit(x, y, x + w, y + h, "modal_node", modal_payload)
+
+    def _draw_rede_power_log(self, d, data, x, y, w, bottom_y):
+        pw = data["pw"]
+        pwr = pw.get("power") or {}
+        router = pw.get("router") or {}
+        dns = pw.get("dns") or {}
+        stats = pw.get("stats") or {}
+        events = pw.get("recent_events") or []
+
+        # 1. 4 Mini KPIs do Registro
+        kg = 14
+        kw = (w - 3 * kg) // 4
+        kh = 114
+        kpis = [
+            ("QUEDAS LUZ", str(stats.get("total_outages", 0)), BAD if stats.get("total_outages", 0) > 0 else OK),
+            ("TEMPO SEM LUZ", fmt_duration(stats.get("total_outage_sec", 0)) if stats.get("total_outage_sec") else "0m", WARN if stats.get("total_outage_sec") else TXT_SEC),
+            ("QUEDAS NET", str(stats.get("total_net_drops", 0)), WARN if stats.get("total_net_drops", 0) > 0 else OK),
+            ("TOMADA OFF", str(stats.get("total_battery_only", 0)), WARN if stats.get("total_battery_only", 0) > 0 else OK),
+        ]
+        for i, (kl, kv, kc) in enumerate(kpis):
+            kx = x + i * (kw + kg)
+            self.rrect(d, kx, y, kw, kh, r=18, fill=CARD, outline=BORDER, width=2)
+            d.text((kx + 16, y + 16), kl, font=font("bold", 17), fill=TXT_MUT)
+            d.text((kx + 16, y + 48), kv, font=font("mbold", 34), fill=kc)
+        y += kh + 18
+
+        # 2. Card Diagnóstico dos 3 Sinais ao Vivo
+        diag_h = 210
+        self.rrect(d, x, y, w, diag_h, r=24, fill=CARD, outline=BORDER_HI, width=2)
+        d.text((x + 26, y + 20), "DIAGNÓSTICO DOS 3 SINAIS (AO VIVO)", font=font("bold", 24), fill=SKY)
+        self._touch_btn(d, x + w - 248, y + 14, 224, 54, "Sondar agora", "probe_power", None, bg=OK_BG, bd=OK_BD, fg=OK, size=22)
+
+        sg = 14
+        sw = (w - 52 - 2 * sg) // 3
+        sy = y + 82
+        sh = 108
+
+        # Sinal 1: Alimentação
+        on_bat = bool(pwr.get("on_battery"))
+        s1_col = BAD if on_bat else OK
+        self.rrect(d, x + 26, sy, sw, sh, r=16, fill=BAD_BG if on_bat else OK_BG, outline=BAD_BD if on_bat else OK_BD, width=2)
+        d.text((x + 42, sy + 12), "1. ALIMENTAÇÃO", font=font("bold", 18), fill=TXT_SEC)
+        d.text((x + 42, sy + 40), "MODO BATERIA" if on_bat else "TOMADA AC ON", font=font("bold", 23), fill=s1_col)
+        d.text((x + 42, sy + 72), f"Bat {pwr.get('bat_pct', data['bat'].get('pct', 0))}% • {pwr.get('bat_volt_mv', 0)/1000:.2f}V", font=font("mono", 18), fill=TXT)
+
+        # Sinal 2: Roteador
+        r_ok = bool(router.get("ok", False))
+        s2_col = OK if r_ok else BAD
+        rx2 = x + 26 + sw + sg
+        self.rrect(d, rx2, sy, sw, sh, r=16, fill=OK_BG if r_ok else BAD_BG, outline=OK_BD if r_ok else BAD_BD, width=2)
+        d.text((rx2 + 16, sy + 12), "2. ROTEADOR LAN", font=font("bold", 18), fill=TXT_SEC)
+        d.text((rx2 + 16, sy + 40), f"OK ({router.get('ms', '--')} ms)" if r_ok else "SEM RESPOSTA", font=font("bold", 23), fill=s2_col)
+        d.text((rx2 + 16, sy + 72), f"GW {router.get('ip', '192.168.3.1')}", font=font("mono", 18), fill=TXT)
+
+        # Sinal 3: DNS Externo
+        d_ok = bool(dns.get("ok", False))
+        s3_col = OK if d_ok else BAD
+        rx3 = rx2 + sw + sg
+        tgs = dns.get("targets") or {}
+        ms_list = [f"{k}:{v['ms']:.0f}ms" for k, v in tgs.items() if v.get("ok") and v.get("ms") is not None]
+        self.rrect(d, rx3, sy, sw, sh, r=16, fill=OK_BG if d_ok else BAD_BG, outline=OK_BD if d_ok else BAD_BD, width=2)
+        d.text((rx3 + 16, sy + 12), "3. DNS EXTERNO", font=font("bold", 18), fill=TXT_SEC)
+        d.text((rx3 + 16, sy + 40), "INTERNET OK" if d_ok else "SEM INTERNET", font=font("bold", 23), fill=s3_col)
+        d.text((rx3 + 16, sy + 72), trunc(d, " ".join(ms_list) or "1.1.1.1 / 8.8.8.8", font("mono", 17), sw - 28), font=font("mono", 17), fill=TXT)
+
+        y += diag_h + 18
+
+        # 3. Histórico Persistente de Incidentes
+        if not events:
+            self.rrect(d, x, y, w, 290, r=24, fill=CARD, outline=OK_BD, width=2)
+            d.text((x + 32, y + 32), "HISTÓRICO LIMPO — NENHUMA QUEDA REGISTRADA", font=font("bold", 27), fill=OK)
+            since = fmt_br_dt(stats.get("monitoring_since"))
+            d.text((x + 32, y + 86), f"Monitorando continuamente desde: {since}", font=font("mono", 22), fill=TXT)
+            d.text((x + 32, y + 132), "Arquivo persistente: /var/lib/a51-power-watch/events.jsonl", font=font("mono", 20), fill=TXT_SEC)
+            d.text((x + 32, y + 178), "O daemon power-watch roda 24/7 mesmo com a tela apagada,", font=font("reg", 22), fill=TXT_SEC)
+            d.text((x + 32, y + 212), "gravando início, fim, duração e drenagem de bateria no disco.", font=font("reg", 22), fill=TXT_SEC)
+            return
+
+        row_h = 132
+        row_gap = 14
+        footer_reserve = 88
+        avail_h = max(row_h, bottom_y - y - footer_reserve)
+        per_page = max(1, (avail_h + row_gap) // (row_h + row_gap))
+        total_pages = max(1, (len(events) + per_page - 1) // per_page)
+        self.rede_page = max(0, min(self.rede_page, total_pages - 1))
+        page_items = events[self.rede_page * per_page:(self.rede_page + 1) * per_page]
+
+        for ev in page_items:
+            etype = ev.get("type", "")
+            is_crit = etype in ("POWER_OUTAGE", "POWER_OUTAGE_NO_NET", "LAN_DOWN")
+            fg = BAD if is_crit else WARN
+            bg = BAD_BG if is_crit else WARN_BG
+            bd = BAD_BD if is_crit else WARN_BD
+            elbl = {"POWER_OUTAGE": "QUEDA DE LUZ", "POWER_OUTAGE_NO_NET": "QUEDA LUZ/NET", "BATTERY_ONLY": "TOMADA OFF", "INTERNET_DOWN": "SEM INTERNET", "LAN_DOWN": "LAN OFFLINE"}.get(etype, etype)
+
+            self.rrect(d, x, y, w, row_h, r=20, fill=bg, outline=bd, width=2)
+            self.pill(d, x + 22, y + 18, elbl, fg, CARD, bd, size=20, px=14, py=5)
+
+            is_open = ev.get("phase") == "start"
+            dur_s = fmt_duration(ev.get("duration_s")) if ev.get("duration_s") is not None else "em andamento"
+            dur_txt = f"EM ANDAMENTO ({dur_s})" if is_open else f"Duração: {dur_s}"
+            dw = d.textlength(dur_txt, font=font("mbold", 21))
+            d.text((x + w - 24 - dw, y + 23), dur_txt, font=font("mbold", 21), fill=fg if is_open else TXT)
+
+            st_t = fmt_br_dt(ev.get("start_time"))
+            en_t = fmt_br_dt(ev.get("end_time")) if not is_open else "em andamento"
+            d.text((x + 22, y + 66), f"Início: {st_t}   →   Fim: {en_t}", font=font("mono", 20), fill=TXT)
+
+            b0 = ev.get("bat_start_pct", "?")
+            b1 = ev.get("bat_end_pct", ev.get("bat_current_pct", "?"))
+            rot_s = "OK" if ev.get("router_ok") else "OFF"
+            dns_s = "OK" if ev.get("dns_ok") else "OFF"
+            d.text((x + 22, y + 96), f"Bateria: {b0}% → {b1}%   •   Roteador: {rot_s}   •   DNS externo: {dns_s}", font=font("reg", 20), fill=TXT_SEC)
+            y += row_h + row_gap
+
+        if total_pages > 1:
+            self._draw_pager(d, x, bottom_y - 78, w, self.rede_page, total_pages, "rede_page", "Registro de energia")
 
     # -----------------------------------------------------------------------
     # ABA 3: SERVIÇOS (Todos os serviços runit locais)
@@ -1589,6 +2144,18 @@ class NOCUI:
             elif payload["metrics"]:
                 mstr = "  •  ".join(f"{k}: {fmt_num(v)}" for k, v in list(payload["metrics"].items())[:6])
                 extra_lines = ["Métricas da última execução:", mstr]
+        elif kind == "node":
+            ok = bool(payload.get("ok"))
+            accent = OK if ok else BAD
+            title = payload.get("name", "Nó de Rede")
+            rows = [
+                ("Status", "ONLINE" if ok else "OFFLINE", accent),
+                ("Endereço / IP", str(payload.get("ip") or "--"), SKY),
+                ("Latência", f"{payload['ms']} ms" if payload.get("ms") is not None else "--", TXT),
+                ("Papel", str(payload.get("role") or "--"), TXT_SEC),
+            ]
+            if payload.get("detail"):
+                extra_lines = ["Detalhes:", str(payload["detail"])]
 
         self.rrect(d, mx, my, mw, mh, r=32, fill=CARD, outline=accent, width=3)
         d.rounded_rectangle([mx + 24, my + 24, mx + mw - 24, my + 32], radius=4, fill=accent)
@@ -1641,6 +2208,8 @@ class NOCUI:
             self.draw_tab_geral(d, data, content_top, content_bottom)
         elif self.active_tab == "saude":
             self.draw_tab_saude(d, data, content_top, content_bottom)
+        elif self.active_tab == "rede":
+            self.draw_tab_rede(d, data, content_top, content_bottom)
         elif self.active_tab == "servicos":
             self.draw_tab_servicos(d, data, content_top, content_bottom)
         elif self.active_tab == "tarefas":
@@ -1694,6 +2263,27 @@ class NOCUI:
             self.mac_view = "watchdog"
             self.mac_page = 0
             self.detail_modal = None
+            return True
+        if action == "tab_rede_log":
+            self.active_tab = "rede"
+            self.rede_view = "power_log"
+            self.rede_page = 0
+            self.detail_modal = None
+            return True
+        if action == "rede_view":
+            self.rede_view = payload
+            self.rede_page = 0
+            return True
+        if action == "rede_page":
+            self.rede_page = max(0, int(payload))
+            return True
+        if action == "probe_power":
+            self.collector.trigger_power_probe()
+            self.show_toast("Sondando bateria, roteador e DNS...")
+            time.sleep(0.4)
+            return "refresh"
+        if action == "modal_node":
+            self.detail_modal = {"kind": "node", "data": payload}
             return True
         if action == "bright":
             self.fb.set_backlight(True, self.fb.brightness + int(payload))
@@ -1883,6 +2473,15 @@ def run_preview(out_dir):
         p = os.path.join(out_dir, f"tab_{t['id']}.png")
         img.convert("RGB").save(p)
         saved.append(p)
+
+    # Prévia da sub-aba Registro de Energia na aba Rede
+    ui.active_tab = "rede"
+    ui.rede_view = "power_log"
+    ui.detail_modal = None
+    img = ui.render(data)
+    p = os.path.join(out_dir, "tab_rede_log.png")
+    img.convert("RGB").save(p)
+    saved.append(p)
 
     # Prévia também do modal de detalhes de um monitor (se houver)
     if data["kuma"]["monitors"]:

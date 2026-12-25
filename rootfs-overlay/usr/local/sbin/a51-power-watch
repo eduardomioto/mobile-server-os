@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""
+Mobile Server OS — Sentinela 24/7 de Energia e Conectividade (a51-power-watch).
+
+Detecta quedas de luz reais combinando 3 sinais independentes:
+  1. Mudança para modo bateria (sysfs ac/usb online == 0 e/ou battery/status == Discharging)
+  2. Ping ICMP ao roteador/gateway local (detectado via `ip route`, ex: 192.168.3.1)
+  3. Ping ICMP a servidores DNS externos (1.1.1.1, 8.8.8.8, fallback 9.9.9.9)
+
+Classificação:
+  - NORMAL              : Energia AC/USB ON, roteador ON, DNS externo ON
+  - POWER_OUTAGE        : Modo bateria + roteador OFF + DNS externo OFF (queda de luz confirmada)
+  - POWER_OUTAGE_NO_NET : Modo bateria + roteador ON (no-break), mas DNS externo OFF
+  - BATTERY_ONLY        : Modo bateria, mas roteador ON e DNS externo ON (carregador/tomada desconectado)
+  - INTERNET_DOWN       : Energia ON + roteador ON, mas DNS externo OFF (queda do provedor/ISP)
+  - LAN_DOWN            : Energia ON, mas roteador/Wi-Fi inacessível
+
+Persistência em /var/lib/a51-power-watch/ (sobrevive a reboots e desligamentos):
+  - state.json   : snapshot ao vivo para o painel framebuffer e integrações
+  - events.jsonl : histórico cronológico de quedas de luz, desconexões de tomada e quedas de rede
+
+Também mede RTT dos nós LAN (Mac mini, Workstation PC) e sinal Wi-Fi para a aba Topologia.
+Sinal SIGUSR1 força uma sondagem imediata.
+"""
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import time
+
+DATA_DIR = os.environ.get("POWER_WATCH_DIR", "/var/lib/a51-power-watch")
+STATE_PATH = os.path.join(DATA_DIR, "state.json")
+EVENTS_PATH = os.path.join(DATA_DIR, "events.jsonl")
+
+CHECK_INTERVAL = int(os.environ.get("POWER_WATCH_INTERVAL", "15"))
+CONFIRM_DELAY = 3
+DNS_SERVERS = ("1.1.1.1", "8.8.8.8")
+DNS_FALLBACK = "9.9.9.9"
+
+LAN_PEERS = [
+    {"id": "mac_mini", "name": "Mac mini M4", "ip": os.environ.get("POWER_WATCH_MAC_IP", "192.168.3.102"), "role": "IA · Triagem · Scraper"},
+    {"id": "pc_linux", "name": "Workstation PC", "ip": os.environ.get("POWER_WATCH_PC_IP", "192.168.3.96"), "role": "SMB Fotos · Triage DB"},
+]
+
+_FORCE_NOW = False
+
+
+def _on_sigusr1(_signum, _frame):
+    global _FORCE_NOW
+    _FORCE_NOW = True
+
+
+def _read_txt(path, default=""):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return default
+
+
+def _read_int(path, default=None):
+    v = _read_txt(path, "")
+    if not v:
+        return default
+    try:
+        return int(v)
+    except Exception:
+        return default
+
+
+def read_power_sensors():
+    """Lê sensores de alimentação externa (AC/USB) e bateria no kernel Linux/Android."""
+    ac_online = _read_int("/sys/class/power_supply/ac/online")
+    usb_online = _read_int("/sys/class/power_supply/usb/online")
+    chg_online = _read_int("/sys/class/power_supply/s2mcs02-charger/online")
+
+    bat_dir = "/sys/class/power_supply/battery"
+    bat_status = _read_txt(os.path.join(bat_dir, "status"), "Unknown")
+    bat_pct = _read_int(os.path.join(bat_dir, "capacity"), 0) or 0
+    bat_temp_raw = _read_int(os.path.join(bat_dir, "temp"), 0) or 0
+    bat_temp_c = round(bat_temp_raw / 10.0, 1)
+    bat_volt_mv = (_read_int(os.path.join(bat_dir, "voltage_now"), 0) or 0) // 1000
+
+    # Determina alimentação externa com precisão (evita falso positivo no limite de carga 80%)
+    ext_signals = [v for v in (ac_online, usb_online) if v is not None]
+    if ext_signals:
+        external_power = any(v == 1 for v in ext_signals)
+        # Se o driver AC/USB reporta 0, mas s2mcs02-charger reporta 1, respeita ac/usb pois no Kane
+        # ac/online=1 indica tomada ligada e ac/online=0 indica sem alimentação externa.
+        on_battery = not external_power
+    else:
+        external_power = bat_status != "Discharging"
+        on_battery = bat_status == "Discharging"
+
+    return {
+        "on_battery": on_battery,
+        "external_power": external_power,
+        "ac_online": ac_online,
+        "usb_online": usb_online,
+        "charger_online": chg_online,
+        "bat_status": bat_status,
+        "bat_pct": bat_pct,
+        "bat_temp_c": bat_temp_c,
+        "bat_volt_mv": bat_volt_mv,
+    }
+
+
+def detect_gateway():
+    """Detecta IP do roteador local e interface ativa via `ip route`."""
+    try:
+        out = subprocess.check_output(["ip", "-4", "route", "show", "default"], timeout=2).decode("utf-8", "ignore")
+        for line in out.splitlines():
+            m = re.search(r"default\s+via\s+(\d+\.\d+\.\d+\.\d+)\s+dev\s+(\S+)", line)
+            if m:
+                return m.group(1), m.group(2)
+    except Exception:
+        pass
+    return os.environ.get("POWER_WATCH_GATEWAY", "192.168.3.1"), "wlan0"
+
+
+def read_wifi_signal(iface="wlan0"):
+    """Lê nível de sinal Wi-Fi em dBm de /proc/net/wireless."""
+    try:
+        with open("/proc/net/wireless", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip().startswith(iface + ":"):
+                    parts = line.split()
+                    if len(parts) >= 4:
+                        lvl = int(float(parts[3].rstrip(".")))
+                        return lvl
+    except Exception:
+        pass
+    return None
+
+
+def ping_host(ip, count=1, timeout=2):
+    """Executa ping ICMP e retorna (ok: bool, rtt_ms: float|None)."""
+    if not ip:
+        return False, None
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/ping", "-n", "-c", str(count), "-W", str(timeout), ip],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=count * timeout + 2,
+            text=True,
+        )
+        if proc.returncode == 0:
+            m = re.search(r"time[=<]\s*([\d.]+)\s*ms", proc.stdout)
+            rtt = round(float(m.group(1)), 1) if m else 0.0
+            return True, rtt
+        return False, None
+    except Exception:
+        return False, None
+
+
+def classify(on_battery, router_ok, dns_ok):
+    if on_battery:
+        if not router_ok and not dns_ok:
+            return "POWER_OUTAGE"
+        if router_ok and not dns_ok:
+            return "POWER_OUTAGE_NO_NET"
+        return "BATTERY_ONLY"
+    if not router_ok and not dns_ok:
+        return "LAN_DOWN"
+    if router_ok and not dns_ok:
+        return "INTERNET_DOWN"
+    return "NORMAL"
+
+
+STATE_LABELS = {
+    "NORMAL": "Energia e Rede Normais",
+    "POWER_OUTAGE": "Queda de Luz Confirmada",
+    "POWER_OUTAGE_NO_NET": "Queda de Luz / Sem Internet",
+    "BATTERY_ONLY": "Modo Bateria (Tomada Desconectada)",
+    "INTERNET_DOWN": "Sem Internet (DNS Externo Off)",
+    "LAN_DOWN": "Roteador / Wi-Fi Inacessível",
+}
+
+
+def run_probe(include_lan_peers=True):
+    ts = int(time.time())
+    iso = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+    pwr = read_power_sensors()
+    gw_ip, gw_iface = detect_gateway()
+    wifi_dbm = read_wifi_signal(gw_iface)
+
+    router_ok, router_ms = ping_host(gw_ip, count=1, timeout=1)
+    if not router_ok:
+        # 2ª tentativa rápida para evitar falso positivo de 1 pacote Wi-Fi
+        router_ok, router_ms = ping_host(gw_ip, count=1, timeout=2)
+
+    dns_results = {}
+    for ip in DNS_SERVERS:
+        ok, ms = ping_host(ip, count=1, timeout=2)
+        dns_results[ip] = {"ok": ok, "ms": ms}
+    dns_ok = any(v["ok"] for v in dns_results.values())
+    if not dns_ok:
+        fb_ok, fb_ms = ping_host(DNS_FALLBACK, count=1, timeout=2)
+        dns_results[DNS_FALLBACK] = {"ok": fb_ok, "ms": fb_ms}
+        dns_ok = fb_ok
+
+    state = classify(pwr["on_battery"], router_ok, dns_ok)
+
+    lan_nodes = []
+    if include_lan_peers:
+        for peer in LAN_PEERS:
+            if router_ok:
+                ok, ms = ping_host(peer["ip"], count=1, timeout=1)
+            else:
+                ok, ms = False, None
+            lan_nodes.append({
+                "id": peer["id"],
+                "name": peer["name"],
+                "ip": peer["ip"],
+                "role": peer["role"],
+                "ok": ok,
+                "ms": ms,
+            })
+
+    return {
+        "ts": ts,
+        "time": iso,
+        "state": state,
+        "state_label": STATE_LABELS.get(state, state),
+        "power": pwr,
+        "router": {"ip": gw_ip, "iface": gw_iface, "ok": router_ok, "ms": router_ms, "wifi_dbm": wifi_dbm},
+        "dns": {"ok": dns_ok, "targets": dns_results},
+        "lan_nodes": lan_nodes,
+    }
+
+
+def write_json_atomic(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def append_event(record):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(EVENTS_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def load_events():
+    if not os.path.isfile(EVENTS_PATH):
+        return []
+    events = []
+    try:
+        with open(EVENTS_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    events.append(json.loads(line))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return events
+
+
+def compute_stats(events, monitoring_since):
+    outages = [e for e in events if e.get("type") in ("POWER_OUTAGE", "POWER_OUTAGE_NO_NET") and e.get("phase") == "end"]
+    open_outages = [e for e in events if e.get("type") in ("POWER_OUTAGE", "POWER_OUTAGE_NO_NET") and e.get("phase") == "start"]
+    closed_ids = {e.get("id") for e in outages}
+    still_open = [e for e in open_outages if e.get("id") not in closed_ids]
+
+    total_outages = len(outages) + len(still_open)
+    total_sec = sum(int(e.get("duration_s") or 0) for e in outages)
+    last_outage = None
+    all_o = sorted(outages + still_open, key=lambda x: x.get("start_ts", 0))
+    if all_o:
+        last_outage = all_o[-1].get("start_time")
+
+    net_drops = [e for e in events if e.get("type") in ("INTERNET_DOWN", "LAN_DOWN") and e.get("phase") == "end"]
+    bat_only = [e for e in events if e.get("type") == "BATTERY_ONLY" and e.get("phase") == "end"]
+
+    return {
+        "monitoring_since": monitoring_since,
+        "total_outages": total_outages,
+        "total_outage_sec": total_sec,
+        "last_outage_at": last_outage,
+        "total_net_drops": len(net_drops),
+        "total_battery_only": len(bat_only),
+    }
+
+
+def load_previous_state():
+    if not os.path.isfile(STATE_PATH):
+        return {}
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def main():
+    global _FORCE_NOW
+    parser = argparse.ArgumentParser(description="Daemon 24/7 de detecção e registro de queda de luz e conectividade")
+    parser.add_argument("--once", action="store_true", help="Executa uma sondagem, grava state.json e sai")
+    args = parser.parse_args()
+
+    os.makedirs(DATA_DIR, exist_ok=True)
+    signal.signal(signal.SIGUSR1, _on_sigusr1)
+
+    prev = load_previous_state()
+    monitoring_since = (prev.get("stats") or {}).get("monitoring_since") or time.strftime("%Y-%m-%d %H:%M:%S")
+    active_incident = prev.get("active_incident")
+
+    # Se havia incidente aberto antes de um reinício/queda total de bateria, fecha se agora voltamos ao normal
+    probe = run_probe(include_lan_peers=True)
+    if active_incident and probe["state"] == "NORMAL":
+        dur = max(0, probe["ts"] - int(active_incident.get("start_ts", probe["ts"])))
+        closed = dict(active_incident)
+        closed.update({
+            "phase": "end",
+            "end_ts": probe["ts"],
+            "end_time": probe["time"],
+            "duration_s": dur,
+            "bat_end_pct": probe["power"]["bat_pct"],
+            "router_end_ok": probe["router"]["ok"],
+            "dns_end_ok": probe["dns"]["ok"],
+            "recovered_after_reboot": True,
+        })
+        append_event(closed)
+        active_incident = None
+
+    current_state = active_incident["type"] if active_incident else "NORMAL"
+    state_since = active_incident["start_time"] if active_incident else probe["time"]
+
+    def save_snapshot(p):
+        events = load_events()
+        # Consolidar lista resumida (últimos 30 incidentes: fechados + aberto se houver)
+        by_id = {}
+        order = []
+        for e in events:
+            eid = e.get("id")
+            if not eid:
+                continue
+            if eid not in by_id:
+                order.append(eid)
+            by_id[eid] = e
+        recent = [by_id[eid] for eid in reversed(order)][:30]
+
+        snap = dict(p)
+        snap["confirmed_state"] = current_state
+        snap["confirmed_label"] = STATE_LABELS.get(current_state, current_state)
+        snap["state_since"] = state_since
+        snap["active_incident"] = active_incident
+        snap["stats"] = compute_stats(events, monitoring_since)
+        snap["recent_events"] = recent
+        write_json_atomic(STATE_PATH, snap)
+
+    # Primeiro snapshot imediato
+    if probe["state"] != current_state and probe["state"] != "NORMAL":
+        # Re-confirma rapidamente antes de abrir incidente
+        time.sleep(CONFIRM_DELAY)
+        probe2 = run_probe(include_lan_peers=True)
+        if probe2["state"] == probe["state"]:
+            probe = probe2
+            inc_id = f"inc-{probe['ts']}"
+            active_incident = {
+                "id": inc_id,
+                "phase": "start",
+                "type": probe["state"],
+                "label": probe["state_label"],
+                "start_ts": probe["ts"],
+                "start_time": probe["time"],
+                "bat_start_pct": probe["power"]["bat_pct"],
+                "bat_status": probe["power"]["bat_status"],
+                "ac_online": probe["power"]["ac_online"],
+                "usb_online": probe["power"]["usb_online"],
+                "router_ip": probe["router"]["ip"],
+                "router_ok": probe["router"]["ok"],
+                "dns_ok": probe["dns"]["ok"],
+                "dns_targets": probe["dns"]["targets"],
+            }
+            append_event(active_incident)
+            current_state = probe["state"]
+            state_since = probe["time"]
+
+    save_snapshot(probe)
+    if args.once:
+        print(json.dumps(load_previous_state(), ensure_ascii=False, indent=2))
+        return
+
+    while True:
+        # Espera CHECK_INTERVAL segundos, acordando imediatamente em SIGUSR1
+        slept = 0.0
+        while slept < CHECK_INTERVAL and not _FORCE_NOW:
+            time.sleep(0.5)
+            slept += 0.5
+        _FORCE_NOW = False
+
+        probe = run_probe(include_lan_peers=True)
+        new_state = probe["state"]
+
+        if new_state != current_state:
+            # Debounce: confirma a mudança de estado após 3s
+            time.sleep(CONFIRM_DELAY)
+            confirm = run_probe(include_lan_peers=True)
+            if confirm["state"] == new_state:
+                probe = confirm
+                # Fecha incidente anterior se houver
+                if active_incident:
+                    dur = max(0, probe["ts"] - int(active_incident.get("start_ts", probe["ts"])))
+                    closed = dict(active_incident)
+                    closed.update({
+                        "phase": "end",
+                        "end_ts": probe["ts"],
+                        "end_time": probe["time"],
+                        "duration_s": dur,
+                        "bat_end_pct": probe["power"]["bat_pct"],
+                        "router_end_ok": probe["router"]["ok"],
+                        "dns_end_ok": probe["dns"]["ok"],
+                        "next_state": new_state,
+                    })
+                    append_event(closed)
+                    active_incident = None
+
+                # Abre novo incidente se não for NORMAL
+                if new_state != "NORMAL":
+                    inc_id = f"inc-{probe['ts']}"
+                    active_incident = {
+                        "id": inc_id,
+                        "phase": "start",
+                        "type": new_state,
+                        "label": probe["state_label"],
+                        "start_ts": probe["ts"],
+                        "start_time": probe["time"],
+                        "bat_start_pct": probe["power"]["bat_pct"],
+                        "bat_status": probe["power"]["bat_status"],
+                        "ac_online": probe["power"]["ac_online"],
+                        "usb_online": probe["power"]["usb_online"],
+                        "router_ip": probe["router"]["ip"],
+                        "router_ok": probe["router"]["ok"],
+                        "dns_ok": probe["dns"]["ok"],
+                        "dns_targets": probe["dns"]["targets"],
+                    }
+                    append_event(active_incident)
+
+                current_state = new_state
+                state_since = probe["time"]
+
+        # Atualiza bateria atual no incidente aberto (para ver drenagem em tempo real)
+        if active_incident:
+            active_incident["bat_current_pct"] = probe["power"]["bat_pct"]
+            active_incident["duration_s"] = max(0, probe["ts"] - int(active_incident.get("start_ts", probe["ts"])))
+
+        save_snapshot(probe)
+
+
+if __name__ == "__main__":
+    main()
