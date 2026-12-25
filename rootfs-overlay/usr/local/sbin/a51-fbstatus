@@ -1,161 +1,573 @@
 #!/usr/bin/env python3
 """
-Mobile Server OS — Painel de status nativo no framebuffer (/dev/fb0).
-Exibe informações em tempo real na tela física do aparelho (CPU, RAM, Disco,
-Temperaturas, Bateria, Wi-Fi, IP, SSH, Painel Web e estado dos serviços runit).
-Controles pelos botões físicos (gpio_keys):
-  - Botão Power    : liga / desliga a tela (economia de energia)
-  - Volume + / -   : aumenta / diminui o brilho da tela
+Mobile Server OS — Painel NOC nativo no framebuffer (/dev/fb0) com navegação por toque.
+
+Recursos:
+  - Interface multi-abas adaptável (GERAL, SAÚDE, SERVIÇOS, TAREFAS)
+  - Navegação nativa por touchscreen (toque em abas/cards/botões + swipe horizontal)
+  - Botões físicos (gpio_keys):
+      * Power    : liga / desliga a tela (0% CPU quando apagada)
+      * Volume + : aumenta brilho (ou acorda a tela se apagada)
+      * Volume - : diminui brilho
+  - Fontes TrueType antialias (DejaVu Sans / Mono via Pillow) com suporte a acentos PT-BR
+  - Fontes de dados locais auto-detectadas:
+      * Sensores e serviços runit (/srv/a51-dash/sensores.json, /etc/service-native/*)
+      * Uptime Kuma (/home/server/uptime-kuma/data/kuma.db — leitura somente-leitura)
+      * Sentinela 24/7 (/home/server/.cache/amz-sentinel-state.json)
+      * Espelho de tarefas do Mac mini (http://127.0.0.1:8765/api/status + cache local)
+  - Modo de prévia offline para validação visual:
+      a51-fbstatus --preview /tmp/fb-preview
 """
+import argparse
+from datetime import datetime, timezone
 import fcntl
 import glob
 import json
 import mmap
 import os
+import re
 import select
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import time
+import urllib.request
 
-# Fonte bitmap 8x8 padrão (ASCII 32..126)
-FONT8X8 = {
-    ' ': (0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00),
-    '!': (0x18,0x3C,0x3C,0x18,0x18,0x00,0x18,0x00),
-    '"': (0x6C,0x6C,0x48,0x00,0x00,0x00,0x00,0x00),
-    '#': (0x6C,0x6C,0xFE,0x6C,0xFE,0x6C,0x6C,0x00),
-    '$': (0x18,0x3E,0x60,0x3C,0x06,0x7C,0x18,0x00),
-    '%': (0x00,0xC6,0xCC,0x18,0x30,0x66,0xC6,0x00),
-    '&': (0x38,0x6C,0x38,0x76,0xDC,0xCC,0x76,0x00),
-    "'": (0x18,0x18,0x30,0x00,0x00,0x00,0x00,0x00),
-    '(': (0x0C,0x18,0x30,0x30,0x30,0x18,0x0C,0x00),
-    ')': (0x30,0x18,0x0C,0x0C,0x0C,0x18,0x30,0x00),
-    '*': (0x00,0x66,0x3C,0xFF,0x3C,0x66,0x00,0x00),
-    '+': (0x00,0x18,0x18,0x7E,0x18,0x18,0x00,0x00),
-    ',': (0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x30),
-    '-': (0x00,0x00,0x00,0x7E,0x00,0x00,0x00,0x00),
-    '.': (0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x00),
-    '/': (0x06,0x0C,0x18,0x30,0x60,0xC0,0x80,0x00),
-    '0': (0x3C,0x66,0x6E,0x76,0x66,0x66,0x3C,0x00),
-    '1': (0x18,0x38,0x18,0x18,0x18,0x18,0x7E,0x00),
-    '2': (0x3C,0x66,0x06,0x1C,0x30,0x66,0x7E,0x00),
-    '3': (0x3C,0x66,0x06,0x1C,0x06,0x66,0x3C,0x00),
-    '4': (0x1C,0x3C,0x6C,0xCC,0xFE,0x0C,0x1E,0x00),
-    '5': (0x7E,0x60,0x7C,0x06,0x06,0x66,0x3C,0x00),
-    '6': (0x1C,0x30,0x60,0x7C,0x66,0x66,0x3C,0x00),
-    '7': (0x7E,0x66,0x06,0x0C,0x18,0x18,0x18,0x00),
-    '8': (0x3C,0x66,0x66,0x3C,0x66,0x66,0x3C,0x00),
-    '9': (0x3C,0x66,0x66,0x3E,0x06,0x0C,0x38,0x00),
-    ':': (0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x00),
-    ';': (0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x30),
-    '<': (0x0C,0x18,0x30,0x60,0x30,0x18,0x0C,0x00),
-    '=': (0x00,0x00,0x7E,0x00,0x00,0x7E,0x00,0x00),
-    '>': (0x30,0x18,0x0C,0x06,0x0C,0x18,0x30,0x00),
-    '?': (0x3C,0x66,0x06,0x0C,0x18,0x00,0x18,0x00),
-    '@': (0x3C,0x66,0x6E,0x6E,0x60,0x62,0x3C,0x00),
-    'A': (0x18,0x3C,0x66,0x66,0x7E,0x66,0x66,0x00),
-    'B': (0x7C,0x66,0x66,0x7C,0x66,0x66,0x7C,0x00),
-    'C': (0x3C,0x66,0x60,0x60,0x60,0x66,0x3C,0x00),
-    'D': (0x78,0x6C,0x66,0x66,0x66,0x6C,0x78,0x00),
-    'E': (0x7E,0x60,0x60,0x7C,0x60,0x60,0x7E,0x00),
-    'F': (0x7E,0x60,0x60,0x7C,0x60,0x60,0x60,0x00),
-    'G': (0x3C,0x66,0x60,0x6E,0x66,0x66,0x3E,0x00),
-    'H': (0x66,0x66,0x66,0x7E,0x66,0x66,0x66,0x00),
-    'I': (0x3C,0x18,0x18,0x18,0x18,0x18,0x3C,0x00),
-    'J': (0x1E,0x0C,0x0C,0x0C,0x6C,0x6C,0x38,0x00),
-    'K': (0x66,0x6C,0x78,0x70,0x78,0x6C,0x66,0x00),
-    'L': (0x60,0x60,0x60,0x60,0x60,0x60,0x7E,0x00),
-    'M': (0xC6,0xEE,0xFE,0xFE,0xD6,0xC6,0xC6,0x00),
-    'N': (0x66,0x76,0x7E,0x7E,0x6E,0x66,0x66,0x00),
-    'O': (0x3C,0x66,0x66,0x66,0x66,0x66,0x3C,0x00),
-    'P': (0x7C,0x66,0x66,0x7C,0x60,0x60,0x60,0x00),
-    'Q': (0x3C,0x66,0x66,0x66,0x6A,0x6C,0x36,0x00),
-    'R': (0x7C,0x66,0x66,0x7C,0x6C,0x66,0x66,0x00),
-    'S': (0x3C,0x66,0x60,0x3C,0x06,0x66,0x3C,0x00),
-    'T': (0x7E,0x18,0x18,0x18,0x18,0x18,0x18,0x00),
-    'U': (0x66,0x66,0x66,0x66,0x66,0x66,0x3C,0x00),
-    'V': (0x66,0x66,0x66,0x66,0x66,0x3C,0x18,0x00),
-    'W': (0xC6,0xC6,0xD6,0xFE,0xFE,0xEE,0xC6,0x00),
-    'X': (0x66,0x66,0x3C,0x18,0x3C,0x66,0x66,0x00),
-    'Y': (0x66,0x66,0x66,0x3C,0x18,0x18,0x18,0x00),
-    'Z': (0x7E,0x06,0x0C,0x18,0x30,0x60,0x7E,0x00),
-    '[': (0x3C,0x30,0x30,0x30,0x30,0x30,0x3C,0x00),
-    '\\':(0xC0,0x60,0x30,0x18,0x0C,0x06,0x02,0x00),
-    ']': (0x3C,0x0C,0x0C,0x0C,0x0C,0x0C,0x3C,0x00),
-    '^': (0x10,0x38,0x6C,0xC6,0x00,0x00,0x00,0x00),
-    '_': (0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xFF),
-    '`': (0x30,0x18,0x0C,0x00,0x00,0x00,0x00,0x00),
-    'a': (0x00,0x00,0x3C,0x06,0x3E,0x66,0x3E,0x00),
-    'b': (0x60,0x60,0x7C,0x66,0x66,0x66,0x7C,0x00),
-    'c': (0x00,0x00,0x3C,0x66,0x60,0x66,0x3C,0x00),
-    'd': (0x06,0x06,0x3E,0x66,0x66,0x66,0x3E,0x00),
-    'e': (0x00,0x00,0x3C,0x66,0x7E,0x60,0x3C,0x00),
-    'f': (0x1C,0x36,0x30,0x78,0x30,0x30,0x30,0x00),
-    'g': (0x00,0x00,0x3E,0x66,0x66,0x3E,0x06,0x3C),
-    'h': (0x60,0x60,0x7C,0x66,0x66,0x66,0x66,0x00),
-    'i': (0x18,0x00,0x38,0x18,0x18,0x18,0x3C,0x00),
-    'j': (0x06,0x00,0x06,0x06,0x06,0x66,0x66,0x3C),
-    'k': (0x60,0x60,0x66,0x6C,0x78,0x6C,0x66,0x00),
-    'l': (0x38,0x18,0x18,0x18,0x18,0x18,0x3C,0x00),
-    'm': (0x00,0x00,0xEC,0xFE,0xD6,0xC6,0xC6,0x00),
-    'n': (0x00,0x00,0x7C,0x66,0x66,0x66,0x66,0x00),
-    'o': (0x00,0x00,0x3C,0x66,0x66,0x66,0x3C,0x00),
-    'p': (0x00,0x00,0x7C,0x66,0x66,0x7C,0x60,0x60),
-    'q': (0x00,0x00,0x3E,0x66,0x66,0x3E,0x06,0x06),
-    'r': (0x00,0x00,0x7C,0x66,0x60,0x60,0x60,0x00),
-    's': (0x00,0x00,0x3E,0x60,0x3C,0x06,0x7C,0x00),
-    't': (0x30,0x30,0x7C,0x30,0x30,0x36,0x1C,0x00),
-    'u': (0x00,0x00,0x66,0x66,0x66,0x66,0x3E,0x00),
-    'v': (0x00,0x00,0x66,0x66,0x66,0x3C,0x18,0x00),
-    'w': (0x00,0x00,0xC6,0xC6,0xD6,0xFE,0x6C,0x00),
-    'x': (0x00,0x00,0x66,0x3C,0x18,0x3C,0x66,0x00),
-    'y': (0x00,0x00,0x66,0x66,0x66,0x3E,0x06,0x3C),
-    'z': (0x00,0x00,0x7E,0x0C,0x18,0x30,0x7E,0x00),
-    '{': (0x0E,0x18,0x18,0x70,0x18,0x18,0x0E,0x00),
-    '|': (0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x00),
-    '}': (0x70,0x18,0x18,0x0E,0x18,0x18,0x70,0x00),
-    '~': (0x76,0xDC,0x00,0x00,0x00,0x00,0x00,0x00),
+from PIL import Image, ImageDraw, ImageFont
+
+# ---------------------------------------------------------------------------
+# Paleta NOC (Tema Escuro de Alta Legibilidade)
+# ---------------------------------------------------------------------------
+BG        = (7, 11, 20, 255)       # #070B14
+CARD      = (15, 23, 42, 255)      # #0F172A
+CARD_ALT  = (20, 30, 52, 255)      # #141E34
+SURFACE   = (26, 38, 64, 255)      # #1A2640
+BORDER    = (37, 52, 82, 255)      # #253452
+BORDER_HI = (56, 78, 118, 255)     # #384E76
+NAV_BG    = (11, 17, 32, 255)      # #0B1120
+
+TXT       = (248, 250, 252, 255)   # #F8FAFC
+TXT_SEC   = (148, 163, 184, 255)   # #94A3B8
+TXT_MUT   = (100, 116, 139, 255)   # #64748B
+
+OK        = (16, 185, 129, 255)    # #10B981
+OK_BG     = (7, 46, 36, 255)       # #072E24
+OK_BD     = (16, 112, 84, 255)
+
+WARN      = (245, 158, 11, 255)    # #F59E0B
+WARN_BG   = (48, 30, 7, 255)       # #301E07
+WARN_BD   = (146, 88, 14, 255)
+
+BAD       = (239, 68, 68, 255)     # #EF4444
+BAD_BG    = (52, 14, 20, 255)      # #340E14
+BAD_BD    = (153, 27, 27, 255)
+
+SKY       = (56, 189, 248, 255)    # #38BDF8
+SKY_BG    = (12, 42, 66, 255)
+SKY_BD    = (24, 96, 140, 255)
+
+INDIGO    = (99, 102, 241, 255)    # #6366F1
+PURPLE    = (168, 85, 247, 255)    # #A855F7
+PURPLE_BG = (38, 20, 62, 255)
+PURPLE_BD = (107, 48, 168, 255)
+
+BAR_BG    = (30, 41, 59, 255)      # #1E293B
+
+# Caminhos configuráveis (com auto-detecção)
+SENSORES_PATH = os.environ.get("FBSTATUS_SENSORES", "/srv/a51-dash/sensores.json")
+KUMA_DB_PATH = os.environ.get("FBSTATUS_KUMA_DB", "/home/server/uptime-kuma/data/kuma.db")
+SENTINEL_STATE_PATH = os.environ.get("FBSTATUS_SENTINEL", "/home/server/.cache/amz-sentinel-state.json")
+MAC_STATUS_URL = os.environ.get("FBSTATUS_MAC_URL", "http://127.0.0.1:8765/api/status")
+MAC_STATUS_CACHE = os.environ.get("FBSTATUS_MAC_CACHE", "/home/server/.cache/amz-status-dashboard.json")
+SERVICE_DIR = "/etc/service-native"
+LOG_ROOT = "/var/log/a51"
+
+SYSTEM_SERVICES = {
+    "bootlog", "chrony", "dash", "dash-sensores", "dhcp", "fbstatus",
+    "glances", "ssh", "usbcon", "usbdhcp", "wpa", "tailscaled", "nginx",
+    "certbot-renew",
 }
 
-def px(rgb):
-    return struct.pack("<I", 0xFF000000 | rgb)
+FONT_PATHS = {
+    "reg":  "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "bold": "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "mono": "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "mbold": "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+}
 
-C_BG      = px(0x070A12)
-C_CARD    = px(0x111827)
-C_BORDER  = px(0x24324B)
-C_ACCENT  = px(0x3B82F6)
-C_ACCENT2 = px(0x8B5CF6)
-C_CYAN    = px(0x22D3EE)
-C_OK      = px(0x10B981)
-C_OK_BG   = px(0x063628)
-C_WARN    = px(0xF59E0B)
-C_BAD     = px(0xEF4444)
-C_TXT     = px(0xF1F5F9)
-C_MUT     = px(0x94A3B8)
-C_BAR_BG  = px(0x1E293B)
+_FONT_CACHE = {}
 
 
-class FramebufferUI:
+def font(style="reg", size=26):
+    key = (style, size)
+    f = _FONT_CACHE.get(key)
+    if f is None:
+        path = FONT_PATHS.get(style, FONT_PATHS["reg"])
+        try:
+            f = ImageFont.truetype(path, size)
+        except Exception:
+            f = ImageFont.load_default()
+        _FONT_CACHE[key] = f
+    return f
+
+
+def strip_emoji(text):
+    """Remove emojis e símbolos fora da cobertura da fonte DejaVu Sans para evitar caixas."""
+    if not text:
+        return ""
+    cleaned = []
+    for ch in str(text):
+        cp = ord(ch)
+        if cp < 0x0250 or ch in "—–•·°±×÷→←↑↓✓✗⚠":
+            cleaned.append(ch)
+        elif 0x2000 <= cp <= 0x206F:
+            cleaned.append(" ")
+    return re.sub(r"\s+", " ", "".join(cleaned)).strip()
+
+
+def fmt_utc_local(ts_str):
+    if not ts_str:
+        return "--"
+    try:
+        dt = datetime.strptime(ts_str[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        return dt.astimezone().strftime("%d/%m %H:%M:%S")
+    except Exception:
+        return ts_str[:19]
+
+
+def fmt_duration(sec):
+    if sec is None or sec < 0:
+        return "--"
+    sec = int(sec)
+    d = sec // 86400
+    h = (sec % 86400) // 3600
+    m = (sec % 3600) // 60
+    s = sec % 60
+    if d >= 1:
+        return f"{d}d {h}h"
+    if h >= 1:
+        return f"{h}h {m:02d}m"
+    if m >= 1:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def fmt_num(n):
+    try:
+        n = int(n)
+    except Exception:
+        return "0"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 10_000:
+        return f"{n / 1_000:.1f}k"
+    if n >= 1_000:
+        return f"{n:,}".replace(",", ".")
+    return str(n)
+
+
+def trunc(draw, text, fnt, max_w):
+    text = strip_emoji(text)
+    if not text:
+        return ""
+    if draw.textlength(text, font=fnt) <= max_w:
+        return text
+    ell = "..."
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if draw.textlength(text[:mid] + ell, font=fnt) <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + ell
+
+
+def wrap_text(draw, text, fnt, max_w, max_lines=3):
+    text = strip_emoji(text)
+    if not text:
+        return []
+    words = text.split()
+    lines = []
+    cur = ""
+    for w in words:
+        cand = f"{cur} {w}".strip() if cur else w
+        if draw.textlength(cand, font=fnt) <= max_w:
+            cur = cand
+        else:
+            if cur:
+                lines.append(cur)
+                if len(lines) >= max_lines:
+                    lines[-1] = trunc(draw, lines[-1] + " " + w, fnt, max_w)
+                    return lines
+            cur = trunc(draw, w, fnt, max_w)
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Coletor de Dados (Leitura Rápida e Tolerante a Falhas)
+# ---------------------------------------------------------------------------
+class DataCollector:
     def __init__(self):
+        self._last_cpu = (0, 0)
+        self._cached_mac = None
+        self._cached_mac_ts = 0.0
+        self._cached_tailscale = None
+        self._cached_tailscale_ts = 0.0
+
+    def cpu_pct(self):
+        try:
+            with open("/proc/stat") as f:
+                fields = [int(x) for x in f.readline().split()[1:]]
+            idle = fields[3] + fields[4]
+            total = sum(fields)
+            li, lt = self._last_cpu
+            self._last_cpu = (idle, total)
+            if lt == 0 or total == lt:
+                return 2.0
+            return max(0.0, min(100.0, 100.0 * (1.0 - (idle - li) / (total - lt))))
+        except Exception:
+            return 0.0
+
+    def load_avg(self):
+        try:
+            with open("/proc/loadavg") as f:
+                p = f.read().split()
+            return f"{p[0]} / {p[1]}"
+        except Exception:
+            return "--"
+
+    def uptime_sec(self):
+        try:
+            with open("/proc/uptime") as f:
+                return int(float(f.read().split()[0]))
+        except Exception:
+            return 0
+
+    def mem_disk(self):
+        info = {}
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    k, v = line.split(":", 1)
+                    info[k.strip()] = int(v.strip().split()[0]) // 1024
+        except Exception:
+            pass
+        mem_t = info.get("MemTotal", 3840)
+        mem_a = info.get("MemAvailable", 3000)
+        mem_u = max(0, mem_t - mem_a)
+        sw_t = info.get("SwapTotal", 2048)
+        sw_f = info.get("SwapFree", 2048)
+        sw_u = max(0, sw_t - sw_f)
+        du = shutil.disk_usage("/")
+        d_tot = du.total / (1024 ** 3)
+        d_free = du.free / (1024 ** 3)
+        d_used = (du.total - du.free) / (1024 ** 3)
+        d_pct = 100.0 * (du.total - du.free) / max(1, du.total)
+        return {
+            "mem_total": mem_t, "mem_avail": mem_a, "mem_used": mem_u,
+            "mem_pct": 100.0 * mem_u / max(1, mem_t),
+            "swap_total": sw_t, "swap_used": sw_u,
+            "disk_total": d_tot, "disk_free": d_free, "disk_used": d_used, "disk_pct": d_pct,
+        }
+
+    def net_info(self):
+        wlan_ip = "Sem IP"
+        usb_ip = "10.15.19.82"
+        ssid = "Desconectado"
+        try:
+            out = subprocess.check_output(["ip", "-4", "-br", "addr"], timeout=2).decode("utf-8", "ignore")
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 3:
+                    if parts[0] == "wlan0":
+                        wlan_ip = parts[2].split("/")[0]
+                    elif parts[0] in ("rndis0", "ncm0", "usb0"):
+                        usb_ip = parts[2].split("/")[0]
+        except Exception:
+            pass
+        try:
+            out = subprocess.check_output(["wpa_cli", "-i", "wlan0", "status"], timeout=2).decode("utf-8", "ignore")
+            for line in out.splitlines():
+                if line.startswith("ssid="):
+                    ssid = line.split("=", 1)[1].strip()
+        except Exception:
+            pass
+        now = time.time()
+        if self._cached_tailscale is None or (now - self._cached_tailscale_ts > 60):
+            ts_ip = ""
+            try:
+                ts_ip = subprocess.check_output(["tailscale", "ip", "-4"], timeout=1.5).decode("utf-8", "ignore").strip().splitlines()[0]
+            except Exception:
+                ts_ip = ""
+            self._cached_tailscale = ts_ip
+            self._cached_tailscale_ts = now
+        return {"ssid": ssid, "wlan_ip": wlan_ip, "usb_ip": usb_ip, "tailscale_ip": self._cached_tailscale or ""}
+
+    def sensores(self):
+        try:
+            with open(SENSORES_PATH) as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def runit_services(self):
+        svcs = []
+        paths = sorted(glob.glob(os.path.join(SERVICE_DIR, "*")))
+        if not paths:
+            return svcs
+        try:
+            out = subprocess.check_output(["sv", "status"] + paths, timeout=2, stderr=subprocess.DEVNULL).decode("utf-8", "ignore")
+            for line in out.splitlines():
+                # Ex: run: /etc/service-native/amz-admin: (pid 10442) 1937s; run: log: ...
+                main_part = line.split(";")[0].strip()
+                m = re.match(r"^(\w+):\s+([^:]+):\s+(?:\(pid\s+(\d+)\)\s+)?(\d+)s", main_part)
+                if not m:
+                    continue
+                state, path, pid, secs = m.group(1), m.group(2), m.group(3), int(m.group(4))
+                name = os.path.basename(path.rstrip("/"))
+                svcs.append({
+                    "name": name,
+                    "ok": state == "run",
+                    "state": state,
+                    "pid": int(pid) if pid else None,
+                    "uptime_s": secs,
+                    "category": "sistema" if name in SYSTEM_SERVICES else "app",
+                })
+        except Exception:
+            sen = self.sensores()
+            for s in sen.get("servicos", []):
+                name = s.get("nome", "")
+                svcs.append({
+                    "name": name,
+                    "ok": bool(s.get("ok")),
+                    "state": "run" if s.get("ok") else "down",
+                    "pid": None,
+                    "uptime_s": None,
+                    "category": "sistema" if name in SYSTEM_SERVICES else "app",
+                })
+        # Ordenar: erros primeiro, depois apps, depois sistema
+        svcs.sort(key=lambda x: (x["ok"], 0 if x["category"] == "app" else 1, x["name"]))
+        return svcs
+
+    def service_tail_logs(self, svc_name, max_lines=6):
+        log_file = os.path.join(LOG_ROOT, svc_name, "current")
+        if not os.path.isfile(log_file):
+            return []
+        try:
+            with open(log_file, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 4096))
+                chunk = f.read().decode("utf-8", "ignore")
+            lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+            return lines[-max_lines:]
+        except Exception:
+            return []
+
+    def sentinel(self):
+        if not os.path.isfile(SENTINEL_STATE_PATH):
+            return {"present": False, "alerts": []}
+        try:
+            with open(SENTINEL_STATE_PATH) as f:
+                raw = json.load(f)
+            active = raw.get("active", {}) or {}
+            streaks = raw.get("streaks", {}) or {}
+            alerts = []
+            for key, info in active.items():
+                alerts.append({
+                    "key": key,
+                    "sev": info.get("sev", "warn"),
+                    "text": strip_emoji(info.get("text", key)),
+                    "first_seen": info.get("first_seen", ""),
+                    "last_sent": info.get("last_sent", ""),
+                    "streak": streaks.get(key, 1),
+                })
+            alerts.sort(key=lambda a: (0 if a["sev"] == "crit" else 1, a["first_seen"]))
+            return {"present": True, "alerts": alerts}
+        except Exception:
+            return {"present": True, "alerts": []}
+
+    def kuma(self):
+        if not os.path.isfile(KUMA_DB_PATH):
+            return {"present": False, "monitors": [], "groups": {}, "up": 0, "down": 0, "uptime24": 100.0}
+        try:
+            con = sqlite3.connect(f"file:{KUMA_DB_PATH}?mode=ro", uri=True, timeout=1.0)
+            cur = con.cursor()
+            rows = cur.execute(
+                "SELECT id, name, type, parent FROM monitor WHERE active = 1 ORDER BY id"
+            ).fetchall()
+            groups = {}
+            monitors = []
+            for mid, name, mtype, parent in rows:
+                clean_name = strip_emoji(name)
+                if mtype == "group":
+                    groups[mid] = clean_name
+                    continue
+                hbs = cur.execute(
+                    "SELECT status, ping, msg, time FROM heartbeat WHERE monitor_id = ? ORDER BY id DESC LIMIT 20",
+                    (mid,),
+                ).fetchall()
+                latest = hbs[0] if hbs else (2, None, "Sem dados", "")
+                st_24 = cur.execute(
+                    "SELECT COUNT(*), SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END) "
+                    "FROM heartbeat WHERE monitor_id = ? AND time >= datetime('now', '-24 hours')",
+                    (mid,),
+                ).fetchone()
+                tot24 = st_24[0] or 0
+                ok24 = st_24[1] or 0
+                up24 = (100.0 * ok24 / tot24) if tot24 > 0 else (100.0 if latest[0] == 1 else 0.0)
+                beats = [h[0] for h in reversed(hbs)]  # oldest -> newest
+                monitors.append({
+                    "id": mid,
+                    "name": clean_name,
+                    "type": mtype,
+                    "parent": parent,
+                    "group": groups.get(parent, "Geral"),
+                    "status": latest[0],  # 1=UP, 0=DOWN, 2=PENDING
+                    "ping": latest[1],
+                    "msg": strip_emoji(latest[2] or ""),
+                    "time": (latest[3] or "")[:19],
+                    "uptime24": up24,
+                    "beats": beats,
+                })
+            con.close()
+            # Ordenar: DOWN primeiro, depois PENDING, depois ordem original
+            monitors.sort(key=lambda m: (0 if m["status"] == 0 else (1 if m["status"] == 2 else 2), m["parent"] or 999, m["id"]))
+            up_cnt = sum(1 for m in monitors if m["status"] == 1)
+            dn_cnt = sum(1 for m in monitors if m["status"] == 0)
+            avg_u24 = (sum(m["uptime24"] for m in monitors) / len(monitors)) if monitors else 100.0
+            return {
+                "present": True,
+                "monitors": monitors,
+                "groups": groups,
+                "up": up_cnt,
+                "down": dn_cnt,
+                "uptime24": avg_u24,
+            }
+        except Exception:
+            return {"present": True, "monitors": [], "groups": {}, "up": 0, "down": 0, "uptime24": 100.0}
+
+    def mac_status(self, force=False):
+        now = time.time()
+        if not force and self._cached_mac is not None and (now - self._cached_mac_ts < 10.0):
+            return self._cached_mac
+        data = None
+        try:
+            with urllib.request.urlopen(MAC_STATUS_URL, timeout=1.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", "ignore"))
+        except Exception:
+            if os.path.isfile(MAC_STATUS_CACHE):
+                try:
+                    with open(MAC_STATUS_CACHE) as f:
+                        data = json.load(f)
+                    data.setdefault("mirror", {})["online"] = False
+                except Exception:
+                    data = None
+        if data is None:
+            res = {"present": False}
+        else:
+            mirror = data.get("mirror") or {}
+            online = bool(mirror.get("online", True))
+            tasks = data.get("tasks") or []
+            prio = {"error": 0, "failed": 0, "late": 1, "running": 2, "ok": 3, "never": 4, "disabled": 5}
+            norm_tasks = []
+            for t in tasks:
+                st = (t.get("status") or "unknown").lower()
+                if t.get("late") and st not in ("error", "failed"):
+                    st = "late"
+                last = t.get("last_real") or t.get("last") or {}
+                norm_tasks.append({
+                    "slug": t.get("slug") or t.get("label") or "?",
+                    "status": st,
+                    "status_text": strip_emoji(t.get("status_text") or st),
+                    "schedule": strip_emoji(t.get("schedule") or ""),
+                    "next_run": (t.get("next_run") or "")[11:16],
+                    "last_start": (last.get("start") or "")[11:16],
+                    "duration_s": last.get("duration_s"),
+                    "error": strip_emoji(last.get("error") or ""),
+                    "skips_24h": t.get("skips_24h") or 0,
+                    "metrics": last.get("metrics") or {},
+                })
+            norm_tasks.sort(key=lambda x: (prio.get(x["status"], 4), x["slug"]))
+            wd = data.get("watchdog") or {}
+            wd_alerts = []
+            for a in wd.get("alerts") or []:
+                wd_alerts.append({
+                    "sev": a.get("sev", "info"),
+                    "text": strip_emoji(a.get("text", "")),
+                })
+            wd_alerts.sort(key=lambda a: (0 if a["sev"] == "crit" else (1 if a["sev"] == "warn" else 2)))
+            res = {
+                "present": True,
+                "online": online,
+                "fetched_at": (mirror.get("fetched_at") or data.get("generated_at") or "")[:19],
+                "lock": data.get("lock"),
+                "kpis_24h": (data.get("kpis") or {}).get("24h") or {},
+                "watchdog_health": wd.get("health", "ok"),
+                "watchdog_text": strip_emoji(wd.get("health_text") or "OK"),
+                "watchdog_alerts": wd_alerts,
+                "tasks": norm_tasks,
+            }
+        self._cached_mac = res
+        self._cached_mac_ts = now
+        return res
+
+    def collect(self, force_mac=False):
+        sen = self.sensores()
+        return {
+            "host": socket.gethostname().upper(),
+            "kernel": os.uname().release,
+            "now": time.strftime("%H:%M"),
+            "now_full": time.strftime("%d/%m %H:%M:%S"),
+            "cpu": self.cpu_pct(),
+            "load": self.load_avg(),
+            "uptime_s": self.uptime_sec(),
+            "md": self.mem_disk(),
+            "net": self.net_info(),
+            "temps": {t.get("nome"): t.get("c", 0) for t in sen.get("temps", [])},
+            "bat": sen.get("bateria") or {"pct": 0, "status": "Unknown", "c": 0, "limite": 0},
+            "services": self.runit_services(),
+            "sentinel": self.sentinel(),
+            "kuma": self.kuma(),
+            "mac": self.mac_status(force=force_mac),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Framebuffer Driver
+# ---------------------------------------------------------------------------
+class FramebufferDevice:
+    def __init__(self, preview_mode=False, w=1080, h=2520):
+        self.preview_mode = preview_mode
+        self.screen_on = True
+        self.brightness = 90
+        if preview_mode:
+            self.w = w
+            self.h = h
+            self.fd = None
+            self.mm = None
+            self.vinfo = None
+            return
         self.fd = open("/dev/fb0", "r+b")
         self.vinfo = bytearray(160)
         fcntl.ioctl(self.fd, 0x4600, self.vinfo)
         vals = struct.unpack_from("16I", self.vinfo, 0)
         self.w = vals[0]
         self.h = vals[1]
-        self.stride = self.w * 4
         self.frame_bytes = self.w * self.h * 4
         self.mm = mmap.mmap(self.fd.fileno(), self.frame_bytes, mmap.MAP_SHARED, mmap.PROT_WRITE | mmap.PROT_READ)
-        self.buf = bytearray(self.frame_bytes)
-        self.screen_on = True
-        self.brightness = 75
-        self._last_cpu = (0, 0)
 
     def set_backlight(self, on=True, brightness=None):
         if brightness is not None:
-            self.brightness = max(15, min(255, brightness))
+            self.brightness = max(15, min(255, int(brightness)))
         self.screen_on = on
+        if self.preview_mode:
+            return
         try:
             with open("/sys/class/graphics/fb0/blank", "w") as f:
                 f.write("0\n" if on else "4\n")
@@ -170,291 +582,1398 @@ class FramebufferUI:
             except Exception:
                 pass
 
-    def clear(self, color=C_BG):
-        row = color * self.w
-        for y in range(self.h):
-            off = y * self.stride
-            self.buf[off:off + self.stride] = row
-
-    def rect(self, x, y, w, h, color):
-        if x < 0: w += x; x = 0
-        if y < 0: h += y; y = 0
-        if x + w > self.w: w = self.w - x
-        if y + h > self.h: h = self.h - y
-        if w <= 0 or h <= 0:
+    def flush_image(self, img):
+        if self.preview_mode:
             return
-        line = color * w
-        row_len = w * 4
-        for ry in range(y, y + h):
-            off = ry * self.stride + x * 4
-            self.buf[off:off + row_len] = line
-
-    def card(self, x, y, w, h, bg=C_CARD, border=C_BORDER, accent=None):
-        self.rect(x, y, w, h, border)
-        self.rect(x + 2, y + 2, w - 4, h - 4, bg)
-        if accent:
-            self.rect(x + 2, y + 2, 8, h - 4, accent)
-
-    def text(self, x, y, s, fg=C_TXT, bg=C_CARD, scale=3):
-        if not s:
-            return
-        fg_s = fg * scale
-        bg_s = bg * scale
-        glyphs = [FONT8X8.get(ch, FONT8X8['?']) for ch in s]
-        total_w = len(glyphs) * 8 * scale
-        if x + total_w > self.w:
-            max_chars = max(1, (self.w - x) // (8 * scale))
-            glyphs = glyphs[:max_chars]
-            total_w = len(glyphs) * 8 * scale
-        row_bytes = total_w * 4
-        for r in range(8):
-            parts = []
-            for g in glyphs:
-                bits = g[r]
-                for c in range(7, -1, -1):
-                    parts.append(fg_s if ((bits >> c) & 1) else bg_s)
-            scanline = b"".join(parts)
-            base_y = y + r * scale
-            for sy in range(scale):
-                ry = base_y + sy
-                if 0 <= ry < self.h:
-                    off = ry * self.stride + x * 4
-                    self.buf[off:off + row_bytes] = scanline
-
-    def bar(self, x, y, w, h, pct, fg=C_OK, bg=C_BAR_BG):
-        self.rect(x, y, w, h, bg)
-        fw = int(w * max(0.0, min(100.0, pct)) / 100.0)
-        if fw > 0:
-            self.rect(x, y, fw, h, fg)
-
-    def flush(self):
-        self.mm[:self.frame_bytes] = self.buf
+        if img.size != (self.w, self.h):
+            img = img.resize((self.w, self.h))
+        raw = img.tobytes("raw", "BGRA")
+        self.mm[:self.frame_bytes] = raw
         try:
-            # Reset xoffset=0 (off 16), yoffset=0 (off 20), bpp=32 (off 24) and trigger FBIOPAN_DISPLAY (0x4606)
             struct.pack_into("III", self.vinfo, 16, 0, 0, 32)
             fcntl.ioctl(self.fd, 0x4606, self.vinfo)
         except Exception:
             pass
 
-    def cpu_pct(self):
-        try:
-            with open("/proc/stat") as f:
-                fields = [int(x) for x in f.readline().split()[1:]]
-            idle = fields[3] + fields[4]
-            total = sum(fields)
-            li, lt = self._last_cpu
-            self._last_cpu = (idle, total)
-            if lt == 0 or total == lt:
-                return 1.0
-            return max(0.0, min(100.0, 100.0 * (1.0 - (idle - li) / (total - lt))))
-        except Exception:
-            return 0.0
+
+# ---------------------------------------------------------------------------
+# UI Renderer & Interaction State
+# ---------------------------------------------------------------------------
+class NOCUI:
+    def __init__(self, fb, collector):
+        self.fb = fb
+        self.collector = collector
+        self.w = fb.w
+        self.h = fb.h
+        self.pad = 36
+        self.cw = self.w - 2 * self.pad
+
+        # Estado de navegação
+        self.active_tab = "geral"
+        self.health_page = 0
+        self.svc_filter = "all"   # all | app | sistema | err
+        self.svc_page = 0
+        self.mac_view = "tasks"   # tasks | watchdog
+        self.mac_page = 0
+        self.auto_rotate = False
+        self.auto_rotate_sec = 15
+        self.last_rotate_ts = time.time()
+        self.detail_modal = None  # dict ou None
+        self.hitboxes = []        # lista de (x0, y0, x1, y1, action, payload)
+        self.toast_text = ""
+        self.toast_until = 0.0
+
+    def available_tabs(self, data):
+        tabs = [{"id": "geral", "label": "Geral"}]
+        if data["kuma"]["present"] or data["sentinel"]["present"]:
+            tabs.append({"id": "saude", "label": "Saúde"})
+        tabs.append({"id": "servicos", "label": "Serviços"})
+        if data["mac"]["present"]:
+            tabs.append({"id": "tarefas", "label": "Tarefas"})
+        return tabs
+
+    def hit(self, x0, y0, x1, y1, action, payload=None):
+        self.hitboxes.append((int(x0), int(y0), int(x1), int(y1), action, payload))
+
+    def show_toast(self, msg, duration=2.0):
+        self.toast_text = msg
+        self.toast_until = time.time() + duration
+
+    # --- Primitivas visuais ---
+    def rrect(self, d, x, y, w, h, r=24, fill=CARD, outline=BORDER, width=2):
+        d.rounded_rectangle([x, y, x + w, y + h], radius=r, fill=fill, outline=outline, width=width)
+
+    def pill(self, d, x, y, text, fg, bg, bd=None, size=22, px=18, py=8):
+        fnt = font("bold", size)
+        tw = int(d.textlength(text, font=fnt))
+        pw = tw + px * 2
+        ph = size + py * 2 + 2
+        d.rounded_rectangle([x, y, x + pw, y + ph], radius=ph // 2, fill=bg, outline=bd, width=2 if bd else 0)
+        d.text((x + px, y + py - 1), text, font=fnt, fill=fg)
+        return pw, ph
+
+    def progress_bar(self, d, x, y, w, h, pct, fg, bg=BAR_BG):
+        r = h // 2
+        d.rounded_rectangle([x, y, x + w, y + h], radius=r, fill=bg)
+        fw = int(w * max(0.0, min(100.0, pct)) / 100.0)
+        if fw >= h:
+            d.rounded_rectangle([x, y, x + fw, y + h], radius=r, fill=fg)
+        elif fw > 0:
+            d.rounded_rectangle([x, y, x + h, y + h], radius=r, fill=fg)
+
+    # --- Ícones vetoriais limpos para a barra inferior ---
+    def draw_icon(self, d, kind, cx, cy, color):
+        s = 20
+        if kind == "geral":
+            # 2x2 grid
+            g = 5
+            b = 14
+            d.rounded_rectangle([cx - b - g // 2, cy - b - g // 2, cx - g // 2, cy - g // 2], radius=4, fill=color)
+            d.rounded_rectangle([cx + g // 2, cy - b - g // 2, cx + b + g // 2, cy - g // 2], radius=4, fill=color)
+            d.rounded_rectangle([cx - b - g // 2, cy + g // 2, cx - g // 2, cy + b + g // 2], radius=4, fill=color)
+            d.rounded_rectangle([cx + g // 2, cy + g // 2, cx + b + g // 2, cy + b + g // 2], radius=4, fill=color)
+        elif kind == "saude":
+            # ECG / Pulse line
+            pts = [
+                (cx - 24, cy + 2), (cx - 12, cy + 2), (cx - 6, cy - 16),
+                (cx + 2, cy + 16), (cx + 10, cy - 6), (cx + 15, cy + 2), (cx + 24, cy + 2),
+            ]
+            d.line(pts, fill=color, width=5, joint="curve")
+        elif kind == "servicos":
+            # 3 stacked server bars
+            for off in (-14, 0, 14):
+                d.rounded_rectangle([cx - 20, cy + off - 4, cx + 20, cy + off + 4], radius=3, outline=color, width=3)
+                d.ellipse([cx - 14, cy + off - 2, cx - 10, cy + off + 2], fill=color)
+        elif kind == "tarefas":
+            # Checklist
+            for off in (-13, 0, 13):
+                d.ellipse([cx - 20, cy + off - 3, cx - 14, cy + off + 3], fill=color)
+                d.line([(cx - 8, cy + off), (cx + 20, cy + off)], fill=color, width=4)
+
+    # --- Top Status Bar (respeita punch-hole no canto superior esquerdo do Moto One Vision) ---
+    def draw_top_bar(self, d, data):
+        # y = 62..136, começa em x=156 à esquerda para ficar 100% livre da câmera frontal
+        y = 66
+        kuma = data["kuma"]
+        sen_alerts = data["sentinel"]["alerts"]
+        svc_err = sum(1 for s in data["services"] if not s["ok"])
+        has_crit = kuma["down"] > 0 or svc_err > 0 or any(a["sev"] == "crit" for a in sen_alerts)
+        has_warn = (not has_crit) and (len(sen_alerts) > 0 or data["bat"].get("status") == "Discharging")
+
+        dot_c = BAD if has_crit else (WARN if has_warn else OK)
+        d.ellipse([158, y + 12, 180, y + 34], fill=dot_c)
+        d.text((194, y + 4), data["host"], font=font("bold", 30), fill=TXT)
+
+        # Direita: Hora + Bateria
+        bat = data["bat"]
+        bpct = bat.get("pct", 0)
+        bst = bat.get("status", "")
+        b_icon = "+" if bst == "Charging" else ("!" if bst == "Discharging" else "")
+        bat_txt = f"{bpct}%{b_icon}"
+        bat_fg = BAD if (bst == "Discharging" and bpct < 60) else (WARN if bst == "Discharging" else OK)
+        bat_bg = BAD_BG if bat_fg == BAD else (WARN_BG if bat_fg == WARN else OK_BG)
+
+        f_clock = font("mbold", 30)
+        clock_w = int(d.textlength(data["now"], font=f_clock))
+        cx = self.w - self.pad - clock_w
+        d.text((cx, y + 4), data["now"], font=f_clock, fill=TXT)
+
+        f_bat = font("bold", 24)
+        bw = int(d.textlength(bat_txt, font=f_bat)) + 28
+        bx = cx - bw - 18
+        d.rounded_rectangle([bx, y + 3, bx + bw, y + 43], radius=14, fill=bat_bg, outline=bat_fg, width=2)
+        d.text((bx + 14, y + 9), bat_txt, font=f_bat, fill=bat_fg)
+
+        # Linha divisória sutil
+        d.line([(self.pad, 138), (self.w - self.pad, 138)], fill=BORDER, width=2)
+
+    # --- Barra Inferior de Abas ---
+    def draw_nav_bar(self, d, data, tabs):
+        nav_h = 186
+        nav_y = self.h - nav_h - 54
+        self.rrect(d, self.pad - 8, nav_y, self.cw + 16, nav_h, r=36, fill=NAV_BG, outline=BORDER_HI, width=2)
+
+        kuma_down = data["kuma"]["down"]
+        sen_cnt = len(data["sentinel"]["alerts"])
+        saude_badge = max(kuma_down, sen_cnt)
+        svc_err = sum(1 for s in data["services"] if not s["ok"])
+        mac_warn = 0
+        if data["mac"]["present"]:
+            if not data["mac"]["online"]:
+                mac_warn = 1
+            else:
+                mac_warn = sum(1 for a in data["mac"]["watchdog_alerts"] if a["sev"] in ("crit", "warn"))
+
+        badges = {
+            "saude": (saude_badge, BAD if saude_badge > 0 else None),
+            "servicos": (svc_err, BAD if svc_err > 0 else None),
+            "tarefas": (mac_warn, BAD if (data["mac"]["present"] and not data["mac"]["online"]) else (WARN if mac_warn > 0 else None)),
+        }
+
+        n = len(tabs)
+        inner_x = self.pad + 8
+        inner_w = self.cw - 16
+        slot_w = inner_w // n
+
+        for i, tab in enumerate(tabs):
+            tid = tab["id"]
+            active = tid == self.active_tab
+            tx0 = inner_x + i * slot_w + 6
+            tx1 = inner_x + (i + 1) * slot_w - 6
+            ty0 = nav_y + 18
+            ty1 = nav_y + nav_h - 18
+            cx = (tx0 + tx1) // 2
+
+            if active:
+                d.rounded_rectangle([tx0, ty0, tx1, ty1], radius=26, fill=SKY_BG, outline=SKY_BD, width=2)
+                # Indicador superior luminoso
+                d.rounded_rectangle([cx - 34, ty0 + 6, cx + 34, ty0 + 12], radius=3, fill=SKY)
+
+            ic_col = SKY if active else TXT_MUT
+            lb_col = TXT if active else TXT_SEC
+            self.draw_icon(d, tid, cx, ty0 + 52, ic_col)
+
+            f_lbl = font("bold", 24)
+            lw = d.textlength(tab["label"], font=f_lbl)
+            d.text((cx - lw / 2, ty0 + 96), tab["label"], font=f_lbl, fill=lb_col)
+
+            # Badge numérico de alerta na aba
+            cnt, bcol = badges.get(tid, (0, None))
+            if cnt > 0 and bcol:
+                btxt = str(cnt) if cnt < 10 else "9+"
+                bf = font("bold", 20)
+                btw = int(d.textlength(btxt, font=bf))
+                bw = max(34, btw + 16)
+                bx = cx + 22
+                by = ty0 + 16
+                d.rounded_rectangle([bx, by, bx + bw, by + 34], radius=17, fill=bcol)
+                d.text((bx + (bw - btw) // 2, by + 4), btxt, font=bf, fill=TXT)
+
+            # Hitbox generosa até o fundo da tela
+            self.hit(tx0 - 6, nav_y - 10, tx1 + 6, self.h, "tab", tid)
+
+        # Dica discreta abaixo da barra
+        hint = "Toque nas abas ou deslize  •  Power: tela  •  Vol +/-: brilho"
+        f_h = font("reg", 20)
+        hw = d.textlength(hint, font=f_h)
+        d.text(((self.w - hw) / 2, self.h - 40), hint, font=f_h, fill=TXT_MUT)
+        return nav_y
+
+    # -----------------------------------------------------------------------
+    # ABA 1: GERAL (Resumo Executivo NOC)
+    # -----------------------------------------------------------------------
+    def draw_tab_geral(self, d, data, top_y, bottom_y):
+        x = self.pad
+        w = self.cw
+        y = top_y
+
+        kuma = data["kuma"]
+        sen = data["sentinel"]["alerts"]
+        svcs = data["services"]
+        svc_ok = sum(1 for s in svcs if s["ok"])
+        svc_tot = len(svcs)
+        svc_err = svc_tot - svc_ok
+        mac = data["mac"]
+        bat = data["bat"]
+
+        down_monitors = [m for m in kuma["monitors"] if m["status"] == 0]
+        crit_sen = [a for a in sen if a["sev"] == "crit"]
+        is_bad = len(down_monitors) > 0 or svc_err > 0 or len(crit_sen) > 0 or (mac["present"] and not mac["online"])
+        is_warn = (not is_bad) and (len(sen) > 0 or bat.get("status") == "Discharging")
+
+        # 1. Hero Health Banner
+        banner_h = 250 if (is_bad or is_warn) else 196
+        if is_bad:
+            b_bg, b_bd, b_fg = BAD_BG, BAD_BD, BAD
+            n_down = len(down_monitors) + svc_err
+            if n_down == 1:
+                headline = "ATENÇÃO · 1 ITEM FORA DO AR"
+            elif n_down > 1:
+                headline = f"ATENÇÃO · {n_down} ITENS FORA DO AR"
+            else:
+                headline = "ALERTA CRÍTICO ATIVO"
+        elif is_warn:
+            b_bg, b_bd, b_fg = WARN_BG, WARN_BD, WARN
+            headline = "OPERANDO COM AVISOS"
+        else:
+            b_bg, b_bd, b_fg = OK_BG, OK_BD, OK
+            headline = "TUDO OPERACIONAL"
+
+        self.rrect(d, x, y, w, banner_h, r=28, fill=b_bg, outline=b_bd, width=3)
+        # Barra lateral luminosa
+        d.rounded_rectangle([x + 14, y + 22, x + 26, y + banner_h - 22], radius=6, fill=b_fg)
+
+        d.text((x + 48, y + 26), headline, font=font("bold", 38), fill=b_fg)
+
+        sub_parts = []
+        if kuma["present"]:
+            sub_parts.append(f"{kuma['up']}/{len(kuma['monitors'])} monitores UP")
+        sub_parts.append(f"{svc_ok}/{svc_tot} serviços OK")
+        if mac["present"]:
+            sub_parts.append("Mac mini ON" if mac["online"] else "Mac mini OFF")
+        d.text((x + 48, y + 84), "  •  ".join(sub_parts), font=font("reg", 26), fill=TXT)
+
+        if is_bad or is_warn:
+            # Mostrar resumo dos 2 principais problemas
+            issues = []
+            for m in down_monitors[:2]:
+                issues.append(f"DOWN: {m['name']}")
+            for a in sen:
+                if len(issues) < 2 and not any(m["name"].split()[0].lower() in a["text"].lower() for m in down_monitors[:2]):
+                    issues.append(a["text"])
+            if not issues and bat.get("status") == "Discharging":
+                issues.append(f"Energia na bateria ({bat.get('pct')}%) — verifique tomada")
+            iy = y + 132
+            for line in issues[:2]:
+                d.text((x + 48, iy), trunc(d, "• " + line, font("bold", 24), w - 210), font=font("bold", 24), fill=TXT)
+                iy += 42
+            # Botão "Ver →"
+            self.pill(d, x + w - 165, y + banner_h - 68, "Ver →", TXT, b_bd, size=24, px=22, py=10)
+            if kuma["present"] or data["sentinel"]["present"]:
+                self.hit(x, y, x + w, y + banner_h, "tab", "saude")
+        else:
+            d.text((x + 48, y + 134), f"Uptime médio 24h: {kuma['uptime24']:.1f}%  •  Nenhum alerta no Sentinela", font=font("reg", 24), fill=TXT_SEC)
+
+        y += banner_h + 24
+
+        # 2. Grade 2×2 de Cards KPI Clicáveis
+        gap = 22
+        tw = (w - gap) // 2
+        th = 186
+
+        # Tile 1: Monitores (Kuma)
+        if kuma["present"]:
+            k_tot = len(kuma["monitors"])
+            k_col = OK if kuma["down"] == 0 else BAD
+            k_val = f"{kuma['up']}/{k_tot}"
+            k_sub = f"{kuma['down']} fora  •  {kuma['uptime24']:.1f}% (24h)" if kuma["down"] else f"100% online  •  {kuma['uptime24']:.1f}%"
+            k_act = ("tab", "saude")
+        else:
+            k_col = OK
+            k_val = f"{data['cpu']:.0f}%"
+            k_sub = f"Load {data['load']}"
+            k_act = (None, None)
+
+        self._draw_kpi_tile(d, x, y, tw, th, "MONITORES" if kuma["present"] else "CPU ATUAL", k_val, k_sub, k_col, k_act)
+
+        # Tile 2: Serviços runit
+        s_col = OK if svc_err == 0 else BAD
+        s_sub = "Todos ativos (runit)" if svc_err == 0 else (f"1 serviço parado" if svc_err == 1 else f"{svc_err} serviços parados")
+        self._draw_kpi_tile(d, x + tw + gap, y, tw, th, "SERVIÇOS LOCAIS", f"{svc_ok}/{svc_tot}", s_sub, s_col, ("tab", "servicos"))
+
+        y += th + gap
+
+        # Tile 3: Mac mini / Tarefas
+        if mac["present"]:
+            m_col = OK if mac["online"] else BAD
+            run_cnt = sum(1 for t in mac["tasks"] if t["status"] == "running")
+            k24 = mac["kpis_24h"]
+            aval = fmt_num(k24.get("avaliadas", 0))
+            m_val = "ONLINE" if mac["online"] else "OFFLINE"
+            m_sub = f"{run_cnt} rodando  •  {aval} fotos/24h" if mac["online"] else "Sem resposta no espelho"
+            self._draw_kpi_tile(d, x, y, tw, th, "MAC MINI M4", m_val, m_sub, m_col, ("tab", "tarefas"))
+        else:
+            self._draw_kpi_tile(d, x, y, tw, th, "UPTIME", fmt_duration(data["uptime_s"]), f"Kernel {data['kernel'][:12]}", SKY, (None, None))
+
+        # Tile 4: Bateria & Energia
+        bpct = bat.get("pct", 0)
+        bst = bat.get("status", "Unknown")
+        blim = bat.get("limite", 0)
+        bc = bat.get("c", 0)
+        b_col = BAD if (bst == "Discharging" and bpct < 60) else (WARN if bst == "Discharging" else OK)
+        st_pt = {"Charging": "Carregando", "Not charging": "Em proteção", "Full": "Completa", "Discharging": "Na bateria!"}.get(bst, bst)
+        b_sub = f"{st_pt}  •  {bc}°C" + (f"  •  Lim {blim}%" if blim else "")
+        self._draw_kpi_tile(d, x + tw + gap, y, tw, th, "ENERGIA / BATERIA", f"{bpct}%", b_sub, b_col, (None, None))
+
+        y += th + 26
+
+        # 3. Card Hardware do Servidor
+        hw_h = 456
+        self.rrect(d, x, y, w, hw_h, r=28)
+        d.text((x + 32, y + 26), "HARDWARE DO SERVIDOR", font=font("bold", 26), fill=SKY)
+        up_lbl = f"Uptime {fmt_duration(data['uptime_s'])}"
+        up_w = d.textlength(up_lbl, font=font("mbold", 24))
+        d.text((x + w - 32 - up_w, y + 28), up_lbl, font=font("mbold", 24), fill=OK)
+
+        md = data["md"]
+        ry = y + 84
+
+        # CPU
+        cpu = data["cpu"]
+        cpu_c = OK if cpu < 65 else (WARN if cpu < 85 else BAD)
+        d.text((x + 32, ry), f"CPU  (8 núcleos  •  load {data['load']})", font=font("reg", 26), fill=TXT)
+        val_s = f"{cpu:4.1f}%"
+        d.text((x + w - 32 - d.textlength(val_s, font=font("mbold", 26)), ry), val_s, font=font("mbold", 26), fill=cpu_c)
+        self.progress_bar(d, x + 32, ry + 40, w - 64, 22, max(2.0, cpu), cpu_c)
+        ry += 90
+
+        # RAM
+        mp = md["mem_pct"]
+        ram_c = SKY if mp < 75 else (WARN if mp < 90 else BAD)
+        d.text((x + 32, ry), f"RAM  ({md['mem_avail']} MB livres de {md['mem_total']} MB)", font=font("reg", 26), fill=TXT)
+        val_s = f"{mp:.0f}%"
+        d.text((x + w - 32 - d.textlength(val_s, font=font("mbold", 26)), ry), val_s, font=font("mbold", 26), fill=ram_c)
+        self.progress_bar(d, x + 32, ry + 40, w - 64, 22, max(2.0, mp), ram_c)
+        ry += 90
+
+        # Disco
+        dp = md["disk_pct"]
+        dsk_c = INDIGO if dp < 75 else (WARN if dp < 90 else BAD)
+        d.text((x + 32, ry), f"Disco UFS  ({md['disk_free']:.0f} GB livres  •  ZRAM {md['swap_used']}/{md['swap_total']} MB)", font=font("reg", 26), fill=TXT)
+        val_s = f"{dp:.1f}%"
+        d.text((x + w - 32 - d.textlength(val_s, font=font("mbold", 26)), ry), val_s, font=font("mbold", 26), fill=dsk_c)
+        self.progress_bar(d, x + 32, ry + 40, w - 64, 22, max(2.0, dp), dsk_c)
+        ry += 92
+
+        # 4 chips de temperatura inline
+        temps = data["temps"]
+        chip_gap = 16
+        chip_w = (w - 64 - 3 * chip_gap) // 4
+        for idx, (label, key) in enumerate([("BIG A73", "BIG"), ("LIT A53", "LITTLE"), ("GPU", "G3D"), ("ISP", "ISP")]):
+            tv = temps.get(key, 0)
+            tc = OK if tv < 55 else (WARN if tv < 70 else BAD)
+            cx = x + 32 + idx * (chip_w + chip_gap)
+            self.rrect(d, cx, ry, chip_w, 82, r=18, fill=SURFACE, outline=BORDER, width=1)
+            d.text((cx + 16, ry + 12), label, font=font("bold", 20), fill=TXT_MUT)
+            d.text((cx + 16, ry + 40), f"{tv}°C", font=font("mbold", 28), fill=tc)
+
+        y += hw_h + 24
+
+        # 4. Card Rede & Conectividade
+        net = data["net"]
+        net_h = 266
+        self.rrect(d, x, y, w, net_h, r=28)
+        d.text((x + 32, y + 24), "REDE & ACESSO", font=font("bold", 26), fill=SKY)
+
+        ny = y + 74
+        rows_net = [
+            ("Wi-Fi", f"{net['ssid']}  •  {net['wlan_ip']}", OK if net["wlan_ip"] != "Sem IP" else WARN),
+            ("Admin LAN", "https://admin.local.amazingfood.ai", TXT),
+            ("Tailscale / SSH", f"{net['tailscale_ip'] or net['usb_ip']}  •  ssh server@{net['wlan_ip']}", TXT_SEC),
+        ]
+        for lbl, val, col in rows_net:
+            d.text((x + 32, ny), lbl, font=font("bold", 24), fill=TXT_MUT)
+            d.text((x + 250, ny), trunc(d, val, font("mono", 24), w - 282), font=font("mono", 24), fill=col)
+            ny += 56
+
+        y += net_h + 24
+
+        # 5. Card Resumo Sentinela 24/7 & Watchdog (preenche com informação útil quando há espaço)
+        ctrl_reserve = 148
+        if (bottom_y - y - ctrl_reserve) >= 200 and (data["sentinel"]["present"] or mac["present"]):
+            sw_h = min(230, bottom_y - y - ctrl_reserve - 22)
+            self.rrect(d, x, y, w, sw_h, r=28)
+            d.text((x + 32, y + 22), "SENTINELA 24/7 & WATCHDOG", font=font("bold", 26), fill=SKY)
+
+            # Linha 1: Sentinela
+            ry1 = y + 72
+            if sen:
+                s_fg, s_bg, s_bd = BAD, BAD_BG, BAD_BD
+                s_badge = f"{len(sen)} ALERTA" if len(sen) == 1 else f"{len(sen)} ALERTAS"
+                s_msg = sen[0]["text"]
+            else:
+                s_fg, s_bg, s_bd = OK, OK_BG, OK_BD
+                s_badge = "OK"
+                s_msg = "Sentinela 24/7: nenhum incidente ativo"
+            self.pill(d, x + 32, ry1, s_badge, s_fg, s_bg, s_bd, size=20, px=16, py=6)
+            d.text((x + 210, ry1 + 5), trunc(d, s_msg, font("reg", 24), w - 242), font=font("reg", 24), fill=TXT if sen else TXT_SEC)
+            self.hit(x + 16, ry1 - 6, x + w - 16, ry1 + 52, "tab", "saude")
+
+            # Linha 2: Watchdog Mac mini
+            if mac["present"]:
+                ry2 = ry1 + 66
+                wd_alerts = mac.get("watchdog_alerts") or []
+                wd_warn = [a for a in wd_alerts if a["sev"] in ("crit", "warn")]
+                if not mac["online"]:
+                    w_fg, w_bg, w_bd, w_badge = BAD, BAD_BG, BAD_BD, "OFFLINE"
+                    w_msg = "Mac mini sem resposta no espelho local"
+                elif wd_warn:
+                    w_fg, w_bg, w_bd, w_badge = WARN, WARN_BG, WARN_BD, f"{len(wd_warn)} AVISO" if len(wd_warn) == 1 else f"{len(wd_warn)} AVISOS"
+                    w_msg = wd_warn[0]["text"]
+                else:
+                    w_fg, w_bg, w_bd, w_badge = OK, OK_BG, OK_BD, "OK"
+                    w_msg = "Watchdog Mac mini sem anomalias"
+                self.pill(d, x + 32, ry2, w_badge, w_fg, w_bg, w_bd, size=20, px=16, py=6)
+                d.text((x + 210, ry2 + 5), trunc(d, w_msg, font("reg", 24), w - 242), font=font("reg", 24), fill=TXT if wd_warn or not mac["online"] else TXT_SEC)
+                self.hit(x + 16, ry2 - 6, x + w - 16, ry2 + 52, "tab_mac_watchdog", None)
+
+            y += sw_h + 22
+
+        # 6. Barra de Controles Rápidos por Toque (ancorada confortavelmente acima das abas)
+        ctrl_h = 122
+        if bottom_y - y >= ctrl_h + 10:
+            y = bottom_y - ctrl_h - 14
+            self.rrect(d, x, y, w, ctrl_h, r=26, fill=CARD_ALT, outline=BORDER, width=2)
+            cy = y + (ctrl_h - 72) // 2
+
+            # Botões de brilho: [ - ] 35% [ + ]
+            bpct_br = int(round(100 * self.fb.brightness / 255))
+            self._touch_btn(d, x + 22, cy, 86, 72, "−", "bright", -35, bg=SURFACE)
+            lbl_br = f"Brilho {bpct_br}%"
+            f_br = font("bold", 24)
+            bw = d.textlength(lbl_br, font=f_br)
+            d.text((x + 116 + (190 - bw) / 2, cy + 20), lbl_br, font=f_br, fill=TXT)
+            self._touch_btn(d, x + 314, cy, 86, 72, "+", "bright", +35, bg=SURFACE)
+
+            # Botão Auto-rotação
+            ar_lbl = f"Auto: {self.auto_rotate_sec}s" if self.auto_rotate else "Auto: OFF"
+            ar_bg = SKY_BG if self.auto_rotate else SURFACE
+            ar_bd = SKY_BD if self.auto_rotate else BORDER_HI
+            ar_fg = SKY if self.auto_rotate else TXT_SEC
+            self._touch_btn(d, x + 430, cy, 260, 72, ar_lbl, "toggle_auto", None, bg=ar_bg, bd=ar_bd, fg=ar_fg)
+
+            # Botão Atualizar agora
+            self._touch_btn(d, x + 712, cy, w - 734, 72, "Atualizar", "refresh", None, bg=OK_BG, bd=OK_BD, fg=OK)
+
+    def _draw_kpi_tile(self, d, x, y, w, h, title, value, sub, color, action_tuple):
+        self.rrect(d, x, y, w, h, r=26)
+        d.rounded_rectangle([x + 2, y + 20, x + 12, y + h - 20], radius=5, fill=color)
+        d.text((x + 32, y + 24), title, font=font("bold", 22), fill=TXT_MUT)
+        d.text((x + 32, y + 62), trunc(d, value, font("bold", 48), w - 54), font=font("bold", 48), fill=color)
+        d.text((x + 32, y + 132), trunc(d, sub, font("reg", 22), w - 54), font=font("reg", 22), fill=TXT_SEC)
+        if action_tuple and action_tuple[0]:
+            self.hit(x, y, x + w, y + h, action_tuple[0], action_tuple[1])
+
+    def _touch_btn(self, d, x, y, w, h, label, action, payload, bg=SURFACE, bd=BORDER_HI, fg=TXT, size=26):
+        self.rrect(d, x, y, w, h, r=20, fill=bg, outline=bd, width=2)
+        fnt = font("bold", size)
+        tw = d.textlength(label, font=fnt)
+        d.text((x + (w - tw) / 2, y + (h - size) / 2 - 2), label, font=fnt, fill=fg)
+        self.hit(x, y, x + w, y + h, action, payload)
+
+    # -----------------------------------------------------------------------
+    # ABA 2: SAÚDE (Uptime Kuma + Sentinela 24/7)
+    # -----------------------------------------------------------------------
+    def draw_tab_saude(self, d, data, top_y, bottom_y):
+        x = self.pad
+        w = self.cw
+        y = top_y
+
+        kuma = data["kuma"]
+        sen = data["sentinel"]["alerts"]
+        monitors = kuma["monitors"]
+
+        # Header resumo
+        sum_h = 114
+        self.rrect(d, x, y, w, sum_h, r=24)
+        d.text((x + 28, y + 20), "SAÚDE DO ECOSSISTEMA", font=font("bold", 30), fill=TXT)
+        d.text((x + 28, y + 64), f"Uptime Kuma ({kuma['uptime24']:.1f}% em 24h)  •  Sentinela 24/7", font=font("reg", 22), fill=TXT_SEC)
+
+        # Badges UP / DOWN à direita
+        px_r = x + w - 28
+        if kuma["down"] > 0:
+            txt_dn = f"{kuma['down']} DOWN"
+            dw = int(d.textlength(txt_dn, font=font("bold", 24))) + 34
+            px_r -= dw
+            self.pill(d, px_r, y + 32, txt_dn, BAD, BAD_BG, BAD_BD, size=24, px=17, py=9)
+            px_r -= 14
+        txt_up = f"{kuma['up']} UP"
+        uw = int(d.textlength(txt_up, font=font("bold", 24))) + 34
+        px_r -= uw
+        self.pill(d, px_r, y + 32, txt_up, OK, OK_BG, OK_BD, size=24, px=17, py=9)
+
+        y += sum_h + 20
+
+        # Card de Alertas Ativos do Sentinela (se houver)
+        if sen:
+            show_sen = sen[:2]
+            sen_blocks = []
+            total_ah = 56
+            for a in show_sen:
+                wlines = wrap_text(d, a["text"], font("bold", 23), w - 56, max_lines=2)
+                sen_blocks.append((a, wlines))
+                total_ah += len(wlines) * 30 + 42
+            self.rrect(d, x, y, w, total_ah, r=24, fill=BAD_BG, outline=BAD_BD, width=2)
+            al_hdr = "ALERTA SENTINELA (1 ATIVO)" if len(sen) == 1 else f"ALERTAS SENTINELA ({len(sen)} ATIVOS)"
+            d.text((x + 28, y + 18), al_hdr, font=font("bold", 24), fill=BAD)
+            ay = y + 54
+            for a, wlines in sen_blocks:
+                for ln in wlines:
+                    d.text((x + 28, ay), ln, font=font("bold", 23), fill=TXT)
+                    ay += 30
+                meta = f"Desde {a['first_seen']}  •  {a['streak']} checagens seguidas"
+                d.text((x + 28, ay + 2), trunc(d, meta, font("reg", 21), w - 56), font=font("reg", 21), fill=TXT_SEC)
+                ay += 40
+            y += total_ah + 18
+
+        # Paginação dos monitores Uptime Kuma
+        row_h = 118
+        row_gap = 14
+        footer_reserve = 94
+        avail_h = max(row_h, bottom_y - y - footer_reserve)
+        per_page = max(1, (avail_h + row_gap) // (row_h + row_gap))
+        total_pages = max(1, (len(monitors) + per_page - 1) // per_page)
+        self.health_page = max(0, min(self.health_page, total_pages - 1))
+
+        start = self.health_page * per_page
+        page_items = monitors[start:start + per_page]
+
+        for m in page_items:
+            st = m["status"]
+            if st == 1:
+                st_lbl, st_fg, st_bg, st_bd = "UP", OK, OK_BG, OK_BD
+                card_bg, card_bd = CARD, BORDER
+            elif st == 0:
+                st_lbl, st_fg, st_bg, st_bd = "DOWN", BAD, BAD_BG, BAD_BD
+                card_bg, card_bd = (36, 16, 24, 255), BAD_BD
+            else:
+                st_lbl, st_fg, st_bg, st_bd = "PEND", WARN, WARN_BG, WARN_BD
+                card_bg, card_bd = CARD, WARN_BD
+
+            self.rrect(d, x, y, w, row_h, r=22, fill=card_bg, outline=card_bd, width=2)
+
+            # Badge de status à esquerda
+            d.rounded_rectangle([x + 20, y + 26, x + 118, y + 90], radius=16, fill=st_bg, outline=st_bd, width=2)
+            f_st = font("bold", 24)
+            stw = d.textlength(st_lbl, font=f_st)
+            d.text((x + 20 + (98 - stw) / 2, y + 44), st_lbl, font=f_st, fill=st_fg)
+
+            # Nome e grupo/mensagem
+            name_x = x + 138
+            right_w = 270
+            d.text((name_x, y + 18), trunc(d, m["name"], font("bold", 28), w - 158 - right_w), font=font("bold", 28), fill=TXT)
+
+            sub_txt = m["msg"] if st == 0 and m["msg"] else f"{m['group']}  •  {m['type'].upper()}"
+            sub_col = BAD if st == 0 else TXT_SEC
+            d.text((name_x, y + 62), trunc(d, sub_txt, font("reg", 22), w - 158 - right_w), font=font("reg", 22), fill=sub_col)
+
+            # Mini barra de 20 heartbeats (assinatura Uptime Kuma) + ping / 24h à direita
+            bx0 = x + w - 248
+            by0 = y + 22
+            beats = m["beats"][-20:]
+            bar_w = 8
+            bar_gap = 3
+            for i in range(20):
+                rx = bx0 + i * (bar_w + bar_gap)
+                if i < 20 - len(beats):
+                    bc = BAR_BG
+                else:
+                    bval = beats[i - (20 - len(beats))]
+                    bc = OK if bval == 1 else (BAD if bval == 0 else WARN)
+                d.rounded_rectangle([rx, by0, rx + bar_w, by0 + 28], radius=3, fill=bc)
+
+            ping_txt = f"{m['ping']} ms" if m["ping"] is not None else "--"
+            up_txt = f"{m['uptime24']:.0f}% 24h"
+            meta_r = f"{ping_txt}  •  {up_txt}"
+            f_mr = font("mono", 22)
+            mw = d.textlength(meta_r, font=f_mr)
+            d.text((x + w - 24 - mw, y + 66), meta_r, font=f_mr, fill=TXT_SEC)
+
+            # Toque na linha abre modal de detalhes
+            self.hit(x, y, x + w, y + row_h, "modal_monitor", m)
+            y += row_h + row_gap
+
+        # Barra de paginação (se > 1 página) ou instrução de toque
+        py = bottom_y - 80
+        if total_pages > 1:
+            self._draw_pager(d, x, py, w, self.health_page, total_pages, "health_page", "Toque num monitor para detalhes")
+        else:
+            d.text((x + 12, py + 18), "Toque em qualquer monitor para ver detalhes do último check", font=font("reg", 22), fill=TXT_MUT)
+
+    # -----------------------------------------------------------------------
+    # ABA 3: SERVIÇOS (Todos os serviços runit locais)
+    # -----------------------------------------------------------------------
+    def draw_tab_servicos(self, d, data, top_y, bottom_y):
+        x = self.pad
+        w = self.cw
+        y = top_y
+
+        all_svcs = data["services"]
+        ok_cnt = sum(1 for s in all_svcs if s["ok"])
+        err_cnt = len(all_svcs) - ok_cnt
+        app_cnt = sum(1 for s in all_svcs if s["category"] == "app")
+        sys_cnt = sum(1 for s in all_svcs if s["category"] == "sistema")
+
+        # Header + Filtros clicáveis
+        hdr_h = 186
+        self.rrect(d, x, y, w, hdr_h, r=24)
+        d.text((x + 28, y + 20), f"SERVIÇOS LOCAIS RUNIT", font=font("bold", 30), fill=TXT)
+        st_txt = f"{ok_cnt}/{len(all_svcs)} ONLINE"
+        st_col = OK if err_cnt == 0 else BAD
+        st_bg = OK_BG if err_cnt == 0 else BAD_BG
+        st_bd = OK_BD if err_cnt == 0 else BAD_BD
+        sw = int(d.textlength(st_txt, font=font("bold", 24))) + 34
+        self.pill(d, x + w - 28 - sw, y + 20, st_txt, st_col, st_bg, st_bd, size=24, px=17, py=8)
+
+        # 4 pílulas de filtro clicáveis
+        filters = [
+            ("all", f"Todos ({len(all_svcs)})"),
+            ("app", f"Apps ({app_cnt})"),
+            ("sistema", f"Sistema ({sys_cnt})"),
+            ("err", f"Erros ({err_cnt})"),
+        ]
+        fx = x + 24
+        fy = y + 96
+        fgap = 14
+        fw = (w - 48 - 3 * fgap) // 4
+        for fid, flbl in filters:
+            active = self.svc_filter == fid
+            bg = SKY_BG if active else SURFACE
+            bd = SKY_BD if active else BORDER
+            fg = SKY if active else TXT_SEC
+            if fid == "err" and err_cnt > 0 and not active:
+                fg = BAD
+                bd = BAD_BD
+            self._touch_btn(d, fx, fy, fw, 66, flbl, "svc_filter", fid, bg=bg, bd=bd, fg=fg, size=23)
+            fx += fw + fgap
+
+        y += hdr_h + 20
+
+        # Filtrar lista
+        if self.svc_filter == "app":
+            svcs = [s for s in all_svcs if s["category"] == "app"]
+        elif self.svc_filter == "sistema":
+            svcs = [s for s in all_svcs if s["category"] == "sistema"]
+        elif self.svc_filter == "err":
+            svcs = [s for s in all_svcs if not s["ok"]]
+        else:
+            svcs = all_svcs
+
+        if not svcs:
+            self.rrect(d, x, y, w, 160, r=24, fill=OK_BG, outline=OK_BD, width=2)
+            d.text((x + 40, y + 58), "Nenhum serviço neste filtro — tudo funcionando normalmente!", font=font("bold", 26), fill=OK)
+            return
+
+        # Grid 2 colunas para caber até 22 serviços numa tela limpa e legível!
+        col_gap = 18
+        row_gap = 16
+        tile_w = (w - col_gap) // 2
+        tile_h = 128
+        footer_reserve = 88
+        avail_h = max(tile_h, bottom_y - y - footer_reserve)
+        rows_per_page = max(1, (avail_h + row_gap) // (tile_h + row_gap))
+        per_page = rows_per_page * 2
+        total_pages = max(1, (len(svcs) + per_page - 1) // per_page)
+        self.svc_page = max(0, min(self.svc_page, total_pages - 1))
+
+        start = self.svc_page * per_page
+        page_items = svcs[start:start + per_page]
+
+        for idx, s in enumerate(page_items):
+            col = idx % 2
+            row = idx // 2
+            tx = x + col * (tile_w + col_gap)
+            ty = y + row * (tile_h + row_gap)
+
+            is_ok = s["ok"]
+            c_bg = CARD if is_ok else BAD_BG
+            c_bd = BORDER if is_ok else BAD_BD
+            acc = (PURPLE if s["category"] == "app" else OK) if is_ok else BAD
+
+            self.rrect(d, tx, ty, tile_w, tile_h, r=20, fill=c_bg, outline=c_bd, width=2)
+            d.rounded_rectangle([tx + 2, ty + 18, tx + 10, ty + tile_h - 18], radius=4, fill=acc)
+
+            # Badge OK/ER no topo direito
+            b_lbl = "OK" if is_ok else "ERRO"
+            b_fg = OK if is_ok else BAD
+            b_bg = OK_BG if is_ok else (70, 16, 22, 255)
+            bw = 62 if is_ok else 88
+            d.rounded_rectangle([tx + tile_w - bw - 18, ty + 18, tx + tile_w - 18, ty + 52], radius=12, fill=b_bg)
+            f_b = font("bold", 20)
+            btw = d.textlength(b_lbl, font=f_b)
+            d.text((tx + tile_w - bw - 18 + (bw - btw) / 2, ty + 23), b_lbl, font=f_b, fill=b_fg)
+
+            # Nome do serviço
+            d.text((tx + 24, ty + 20), trunc(d, s["name"], font("bold", 26), tile_w - bw - 48), font=font("bold", 26), fill=TXT)
+
+            # Uptime + PID + Categoria
+            up_str = fmt_duration(s["uptime_s"]) if s["uptime_s"] is not None else "--"
+            cat_str = "APP" if s["category"] == "app" else "SYS"
+            pid_str = f"PID {s['pid']}" if s["pid"] else "parado"
+            d.text((tx + 24, ty + 68), f"{cat_str}  •  {up_str}  •  {pid_str}", font=font("mono", 20), fill=TXT_SEC)
+
+            self.hit(tx, ty, tx + tile_w, ty + tile_h, "modal_service", s)
+
+        py = bottom_y - 78
+        if total_pages > 1:
+            self._draw_pager(d, x, py, w, self.svc_page, total_pages, "svc_page", "Toque num serviço para ver logs")
+        else:
+            d.text((x + 12, py + 18), "Toque em qualquer serviço para ver PID, estado e últimos logs", font=font("reg", 22), fill=TXT_MUT)
+
+    # -----------------------------------------------------------------------
+    # ABA 4: TAREFAS (Espelho Mac mini — amz-status-dashboard)
+    # -----------------------------------------------------------------------
+    def draw_tab_tarefas(self, d, data, top_y, bottom_y):
+        x = self.pad
+        w = self.cw
+        y = top_y
+
+        mac = data["mac"]
+        online = mac.get("online", False)
+        lock = mac.get("lock") or {}
+        k24 = mac.get("kpis_24h") or {}
+        wd_alerts = mac.get("watchdog_alerts") or []
+        tasks = mac.get("tasks") or []
+
+        # 1. Card Header Mac mini + Lock + KPIs 24h
+        hdr_h = 330
+        self.rrect(d, x, y, w, hdr_h, r=26, fill=CARD if online else BAD_BG, outline=BORDER if online else BAD_BD, width=2)
+        d.text((x + 28, y + 22), "MAC MINI M4  •  TAREFAS", font=font("bold", 30), fill=TXT)
+
+        st_lbl = "ONLINE" if online else "OFFLINE (CACHE)"
+        st_fg = OK if online else BAD
+        st_bg = OK_BG if online else (70, 16, 22, 255)
+        st_bd = OK_BD if online else BAD_BD
+        sw = int(d.textlength(st_lbl, font=font("bold", 24))) + 34
+        self.pill(d, x + w - 28 - sw, y + 20, st_lbl, st_fg, st_bg, st_bd, size=24, px=17, py=8)
+
+        # Lock atual
+        if lock and lock.get("task"):
+            since = (lock.get("since") or "")[11:16]
+            lock_txt = f"Em execução (lock): {lock['task']}  •  desde {since}"
+            d.rounded_rectangle([x + 28, y + 76, x + w - 28, y + 126], radius=14, fill=PURPLE_BG, outline=PURPLE_BD, width=2)
+            d.text((x + 46, y + 88), trunc(d, lock_txt, font("bold", 23), w - 92), font=font("bold", 23), fill=PURPLE)
+        else:
+            d.text((x + 28, y + 84), f"Sem lock ativo  •  Último sync: {mac.get('fetched_at', '--')[11:19]}", font=font("reg", 24), fill=TXT_SEC)
+
+        # 4 Mini KPIs 24h
+        ky = y + 144
+        kgap = 14
+        kw = (w - 56 - 3 * kgap) // 4
+        kpis = [
+            ("AVALIADAS 24H", fmt_num(k24.get("avaliadas", 0)), SKY),
+            ("APROVADAS", fmt_num(k24.get("aprovadas", 0)), OK),
+            ("A REVISAR", fmt_num(k24.get("a_revisar", 0)), WARN),
+            ("CARDÁPIOS", fmt_num(k24.get("cardapios_movidos", 0)), PURPLE),
+        ]
+        for i, (kl, kv, kc) in enumerate(kpis):
+            kx = x + 28 + i * (kw + kgap)
+            self.rrect(d, kx, ky, kw, 90, r=16, fill=SURFACE, outline=BORDER, width=1)
+            d.text((kx + 14, ky + 12), kl, font=font("bold", 17), fill=TXT_MUT)
+            d.text((kx + 14, ky + 40), kv, font=font("mbold", 30), fill=kc)
+
+        # Toggle Sub-view: [ Tarefas (15) ] [ Watchdog (8) ]
+        ty = y + 250
+        half = (w - 56 - 16) // 2
+        self._touch_btn(
+            d, x + 28, ty, half, 62, f"Tarefas ({len(tasks)})", "mac_view", "tasks",
+            bg=SKY_BG if self.mac_view == "tasks" else SURFACE,
+            bd=SKY_BD if self.mac_view == "tasks" else BORDER,
+            fg=SKY if self.mac_view == "tasks" else TXT_SEC,
+            size=24,
+        )
+        wd_active = self.mac_view == "watchdog"
+        wd_has = len(wd_alerts) > 0
+        self._touch_btn(
+            d, x + 28 + half + 16, ty, half, 62, f"Watchdog ({len(wd_alerts)})", "mac_view", "watchdog",
+            bg=WARN_BG if wd_active else SURFACE,
+            bd=WARN_BD if (wd_active or wd_has) else BORDER,
+            fg=WARN if (wd_active or wd_has) else TXT_SEC,
+            size=24,
+        )
+
+        y += hdr_h + 20
+
+        footer_reserve = 88
+        avail_h = max(120, bottom_y - y - footer_reserve)
+
+        if self.mac_view == "watchdog":
+            if not wd_alerts:
+                self.rrect(d, x, y, w, 160, r=24, fill=OK_BG, outline=OK_BD, width=2)
+                d.text((x + 36, y + 60), "Watchdog limpo — nenhum alerta nas tarefas do Mac mini.", font=font("bold", 26), fill=OK)
+                return
+            row_h = 136
+            row_gap = 14
+            per_page = max(1, (avail_h + row_gap) // (row_h + row_gap))
+            total_pages = max(1, (len(wd_alerts) + per_page - 1) // per_page)
+            self.mac_page = max(0, min(self.mac_page, total_pages - 1))
+            items = wd_alerts[self.mac_page * per_page:(self.mac_page + 1) * per_page]
+            for a in items:
+                sev = a["sev"]
+                fg = BAD if sev == "crit" else (WARN if sev == "warn" else SKY)
+                bg = BAD_BG if sev == "crit" else (WARN_BG if sev == "warn" else CARD)
+                bd = BAD_BD if sev == "crit" else (WARN_BD if sev == "warn" else BORDER)
+                self.rrect(d, x, y, w, row_h, r=20, fill=bg, outline=bd, width=2)
+                self.pill(d, x + 20, y + 18, sev.upper(), fg, SURFACE, bd, size=20, px=14, py=6)
+                lines = wrap_text(d, a["text"], font("reg", 23), w - 160, max_lines=3)
+                ly = y + 18
+                for ln in lines:
+                    d.text((x + 138, ly), ln, font=font("reg", 23), fill=TXT)
+                    ly += 34
+                y += row_h + row_gap
+            if total_pages > 1:
+                self._draw_pager(d, x, bottom_y - 78, w, self.mac_page, total_pages, "mac_page", "Alertas do Watchdog")
+            return
+
+        # Lista de Tarefas
+        row_h = 98
+        row_gap = 12
+        per_page = max(1, (avail_h + row_gap) // (row_h + row_gap))
+        total_pages = max(1, (len(tasks) + per_page - 1) // per_page)
+        self.mac_page = max(0, min(self.mac_page, total_pages - 1))
+        items = tasks[self.mac_page * per_page:(self.mac_page + 1) * per_page]
+
+        st_styles = {
+            "running":  ("RUN",  PURPLE, PURPLE_BG, PURPLE_BD),
+            "ok":       ("OK",   OK,     OK_BG,     OK_BD),
+            "error":    ("ERR",  BAD,    BAD_BG,    BAD_BD),
+            "failed":   ("ERR",  BAD,    BAD_BG,    BAD_BD),
+            "late":     ("LATE", WARN,   WARN_BG,   WARN_BD),
+            "disabled": ("OFF",  TXT_MUT, SURFACE,  BORDER),
+            "never":    ("NEW",  TXT_SEC, SURFACE,  BORDER),
+        }
+
+        for t in items:
+            lbl, fg, bg, bd = st_styles.get(t["status"], ("?", TXT_SEC, SURFACE, BORDER))
+            self.rrect(d, x, y, w, row_h, r=18, fill=CARD, outline=bd if t["status"] in ("running", "error", "failed", "late") else BORDER, width=2)
+
+            # Badge status
+            d.rounded_rectangle([x + 18, y + 22, x + 108, y + 76], radius=14, fill=bg, outline=bd, width=2)
+            f_st = font("bold", 22)
+            stw = d.textlength(lbl, font=f_st)
+            d.text((x + 18 + (90 - stw) / 2, y + 36), lbl, font=f_st, fill=fg)
+
+            # Nome da tarefa + agendamento/info
+            d.text((x + 128, y + 16), trunc(d, t["slug"], font("bold", 26), w - 340), font=font("bold", 26), fill=TXT)
+
+            info_parts = []
+            if t["last_start"]:
+                info_parts.append(f"Últ: {t['last_start']}")
+            if t["duration_s"] is not None:
+                info_parts.append(fmt_duration(t["duration_s"]))
+            if t["skips_24h"]:
+                info_parts.append(f"{t['skips_24h']} skips/24h")
+            if not info_parts and t["schedule"]:
+                info_parts.append(t["schedule"])
+            d.text((x + 128, y + 54), trunc(d, "  •  ".join(info_parts), font("reg", 21), w - 340), font=font("reg", 21), fill=TXT_SEC)
+
+            # Próxima execução à direita
+            if t["next_run"]:
+                nr = f"Próx {t['next_run']}"
+                nw = d.textlength(nr, font=font("mono", 22))
+                d.text((x + w - 24 - nw, y + 34), nr, font=font("mono", 22), fill=TXT_MUT)
+            elif t["status"] == "running":
+                rn = "Ativa"
+                nw = d.textlength(rn, font=font("bold", 22))
+                d.text((x + w - 24 - nw, y + 34), rn, font=font("bold", 22), fill=PURPLE)
+
+            self.hit(x, y, x + w, y + row_h, "modal_task", t)
+            y += row_h + row_gap
+
+        if total_pages > 1:
+            self._draw_pager(d, x, bottom_y - 78, w, self.mac_page, total_pages, "mac_page", "Toque numa tarefa para detalhes")
+        else:
+            d.text((x + 12, bottom_y - 60), "Toque em qualquer tarefa para ver métricas e agendamento", font=font("reg", 22), fill=TXT_MUT)
+
+    def _draw_pager(self, d, x, y, w, page, total, action, hint):
+        btn_w = 210
+        btn_h = 68
+        self._touch_btn(
+            d, x, y, btn_w, btn_h, "◀ Anterior", action, page - 1,
+            bg=SURFACE if page > 0 else CARD,
+            bd=BORDER_HI if page > 0 else BORDER,
+            fg=TXT if page > 0 else TXT_MUT,
+            size=24,
+        )
+        mid_txt = f"Página {page + 1} de {total}"
+        f_m = font("bold", 24)
+        mw = d.textlength(mid_txt, font=f_m)
+        d.text((x + (w - mw) / 2, y + 18), mid_txt, font=f_m, fill=TXT_SEC)
+        self._touch_btn(
+            d, x + w - btn_w, y, btn_w, btn_h, "Próxima ▶", action, page + 1,
+            bg=SURFACE if page < total - 1 else CARD,
+            bd=BORDER_HI if page < total - 1 else BORDER,
+            fg=TXT if page < total - 1 else TXT_MUT,
+            size=24,
+        )
+
+    # -----------------------------------------------------------------------
+    # Overlay Modal de Detalhes (ao tocar num Monitor / Serviço / Tarefa)
+    # -----------------------------------------------------------------------
+    def draw_modal(self, img, d):
+        m = self.detail_modal
+        if not m:
+            return
+        # Scrim escuro translúcido
+        overlay = Image.new("RGBA", (self.w, self.h), (4, 7, 14, 210))
+        img.alpha_composite(overlay)
+        d = ImageDraw.Draw(img)
+
+        # Limpa hitboxes de fundo — apenas modal recebe toques
+        self.hitboxes = []
+        mx = 56
+        mw = self.w - 112
+        mh = 980
+        my = (self.h - mh) // 2
+
+        # Tocar fora fecha
+        self.hit(0, 0, self.w, my, "close_modal", None)
+        self.hit(0, my + mh, self.w, self.h, "close_modal", None)
+
+        kind = m["kind"]
+        payload = m["data"]
+        accent = SKY
+        title = ""
+        rows = []
+        extra_lines = []
+
+        if kind == "monitor":
+            st = payload["status"]
+            accent = OK if st == 1 else (BAD if st == 0 else WARN)
+            title = payload["name"]
+            rows = [
+                ("Status", "ONLINE (UP)" if st == 1 else ("FORA DO AR (DOWN)" if st == 0 else "PENDENTE"), accent),
+                ("Grupo", payload["group"], TXT),
+                ("Tipo", payload["type"].upper(), TXT),
+                ("Latência", f"{payload['ping']} ms" if payload["ping"] is not None else "--", SKY),
+                ("Uptime 24h", f"{payload['uptime24']:.2f}%", OK if payload["uptime24"] >= 99 else WARN),
+                ("Último check", fmt_utc_local(payload["time"]), TXT_SEC),
+            ]
+            if payload["msg"]:
+                extra_lines = ["Mensagem:", payload["msg"]]
+        elif kind == "service":
+            accent = OK if payload["ok"] else BAD
+            title = f"Serviço: {payload['name']}"
+            rows = [
+                ("Estado", "RODANDO (run)" if payload["ok"] else f"PARADO ({payload['state']})", accent),
+                ("Categoria", "Aplicação" if payload["category"] == "app" else "Sistema", TXT),
+                ("PID", str(payload["pid"] or "--"), SKY),
+                ("Uptime", fmt_duration(payload["uptime_s"]), TXT),
+            ]
+            logs = self.collector.service_tail_logs(payload["name"], max_lines=5)
+            extra_lines = ["Últimas linhas do log:"] + (logs if logs else ["(Sem log dedicado em /var/log/a51)"])
+        elif kind == "task":
+            st = payload["status"]
+            accent = PURPLE if st == "running" else (OK if st == "ok" else (BAD if st in ("error", "failed") else WARN))
+            title = payload["slug"]
+            rows = [
+                ("Estado", payload["status_text"], accent),
+                ("Agenda", payload["schedule"] or "--", TXT),
+                ("Última exec.", payload["last_start"] or "--", TXT),
+                ("Duração", fmt_duration(payload["duration_s"]), SKY),
+                ("Próxima exec.", payload["next_run"] or "--", TXT_SEC),
+                ("Skips (24h)", str(payload["skips_24h"]), WARN if payload["skips_24h"] > 50 else TXT_SEC),
+            ]
+            if payload["error"]:
+                extra_lines = ["Último aviso/erro:", payload["error"]]
+            elif payload["metrics"]:
+                mstr = "  •  ".join(f"{k}: {fmt_num(v)}" for k, v in list(payload["metrics"].items())[:6])
+                extra_lines = ["Métricas da última execução:", mstr]
+
+        self.rrect(d, mx, my, mw, mh, r=32, fill=CARD, outline=accent, width=3)
+        d.rounded_rectangle([mx + 24, my + 24, mx + mw - 24, my + 32], radius=4, fill=accent)
+
+        d.text((mx + 36, my + 56), trunc(d, title, font("bold", 34), mw - 72), font=font("bold", 34), fill=TXT)
+
+        ry = my + 126
+        for k, v, col in rows:
+            d.text((mx + 36, ry), k, font=font("bold", 24), fill=TXT_MUT)
+            d.text((mx + 270, ry), trunc(d, v, font("bold", 26), mw - 306), font=font("bold", 26), fill=col)
+            d.line([(mx + 36, ry + 42), (mx + mw - 36, ry + 42)], fill=BORDER, width=1)
+            ry += 56
+
+        if extra_lines:
+            ry += 16
+            d.text((mx + 36, ry), extra_lines[0], font=font("bold", 24), fill=SKY)
+            ry += 38
+            box_h = max(120, (my + mh - 130) - ry)
+            self.rrect(d, mx + 32, ry, mw - 64, box_h, r=18, fill=SURFACE, outline=BORDER, width=1)
+            ly = ry + 16
+            for raw_ln in extra_lines[1:]:
+                for wln in wrap_text(d, raw_ln, font("mono", 20), mw - 104, max_lines=3):
+                    if ly + 28 < ry + box_h - 10:
+                        d.text((mx + 50, ly), wln, font=font("mono", 20), fill=TXT)
+                        ly += 30
+
+        # Botão Fechar
+        self._touch_btn(d, mx + 36, my + mh - 104, mw - 72, 74, "Fechar", "close_modal", None, bg=SURFACE, bd=accent, fg=TXT, size=28)
+
+    # -----------------------------------------------------------------------
+    # Renderização Completa de um Frame
+    # -----------------------------------------------------------------------
+    def render(self, data):
+        self.hitboxes = []
+        tabs = self.available_tabs(data)
+        tab_ids = [t["id"] for t in tabs]
+        if self.active_tab not in tab_ids:
+            self.active_tab = "geral"
+
+        img = Image.new("RGBA", (self.w, self.h), BG)
+        d = ImageDraw.Draw(img)
+
+        self.draw_top_bar(d, data)
+        nav_y = self.draw_nav_bar(d, data, tabs)
+
+        content_top = 158
+        content_bottom = nav_y - 18
+
+        if self.active_tab == "geral":
+            self.draw_tab_geral(d, data, content_top, content_bottom)
+        elif self.active_tab == "saude":
+            self.draw_tab_saude(d, data, content_top, content_bottom)
+        elif self.active_tab == "servicos":
+            self.draw_tab_servicos(d, data, content_top, content_bottom)
+        elif self.active_tab == "tarefas":
+            self.draw_tab_tarefas(d, data, content_top, content_bottom)
+
+        if self.detail_modal:
+            self.draw_modal(img, d)
+
+        # Toast temporário de feedback tátil
+        if self.toast_text and time.time() < self.toast_until:
+            f_t = font("bold", 26)
+            tw = int(d.textlength(self.toast_text, font=f_t)) + 56
+            tx = (self.w - tw) // 2
+            ty = nav_y - 84
+            d.rounded_rectangle([tx, ty, tx + tw, ty + 62], radius=31, fill=SKY_BG, outline=SKY, width=2)
+            d.text((tx + 28, ty + 16), self.toast_text, font=f_t, fill=TXT)
+
+        return img
+
+    # -----------------------------------------------------------------------
+    # Tratamento de Gestos e Ações
+    # -----------------------------------------------------------------------
+    def handle_tap(self, x, y, data):
+        for x0, y0, x1, y1, action, payload in reversed(self.hitboxes):
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return self._execute_action(action, payload, data)
+        return False
+
+    def handle_swipe(self, direction, data):
+        if self.detail_modal:
+            self.detail_modal = None
+            return True
+        tabs = [t["id"] for t in self.available_tabs(data)]
+        if len(tabs) <= 1:
+            return False
+        idx = tabs.index(self.active_tab) if self.active_tab in tabs else 0
+        self.active_tab = tabs[(idx + direction) % len(tabs)]
+        self.last_rotate_ts = time.time()
+        return True
+
+    def _execute_action(self, action, payload, data):
+        self.last_rotate_ts = time.time()
+        if action == "tab":
+            if self.active_tab != payload:
+                self.active_tab = payload
+                self.detail_modal = None
+                return True
+            return False
+        if action == "tab_mac_watchdog":
+            self.active_tab = "tarefas"
+            self.mac_view = "watchdog"
+            self.mac_page = 0
+            self.detail_modal = None
+            return True
+        if action == "bright":
+            self.fb.set_backlight(True, self.fb.brightness + int(payload))
+            pct = int(round(100 * self.fb.brightness / 255))
+            self.show_toast(f"Brilho: {pct}%")
+            return True
+        if action == "toggle_auto":
+            self.auto_rotate = not self.auto_rotate
+            self.show_toast(f"Rotação automática: {'ON (' + str(self.auto_rotate_sec) + 's)' if self.auto_rotate else 'OFF'}")
+            return True
+        if action == "refresh":
+            self.show_toast("Dados atualizados")
+            return "refresh"
+        if action == "health_page":
+            self.health_page = max(0, int(payload))
+            return True
+        if action == "svc_filter":
+            self.svc_filter = payload
+            self.svc_page = 0
+            return True
+        if action == "svc_page":
+            self.svc_page = max(0, int(payload))
+            return True
+        if action == "mac_view":
+            self.mac_view = payload
+            self.mac_page = 0
+            return True
+        if action == "mac_page":
+            self.mac_page = max(0, int(payload))
+            return True
+        if action == "modal_monitor":
+            self.detail_modal = {"kind": "monitor", "data": payload}
+            return True
+        if action == "modal_service":
+            self.detail_modal = {"kind": "service", "data": payload}
+            return True
+        if action == "modal_task":
+            self.detail_modal = {"kind": "task", "data": payload}
+            return True
+        if action == "close_modal":
+            self.detail_modal = None
+            return True
+        return False
 
 
-def get_net_info():
-    wlan_ip = "Sem IP"
-    usb_ip = "10.15.19.82"
-    ssid = "Desconectado"
-    try:
-        out = subprocess.check_output(["ip", "-4", "-br", "addr"], timeout=2).decode("utf-8", "ignore")
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) >= 3:
-                if parts[0] == "wlan0":
-                    wlan_ip = parts[2].split("/")[0]
-                elif parts[0] in ("rndis0", "ncm0", "usb0"):
-                    usb_ip = parts[2].split("/")[0]
-    except Exception:
-        pass
-    try:
-        out = subprocess.check_output(["wpa_cli", "-i", "wlan0", "status"], timeout=2).decode("utf-8", "ignore")
-        for line in out.splitlines():
-            if line.startswith("ssid="):
-                ssid = line.split("=", 1)[1].strip()
-    except Exception:
-        pass
-    return ssid, wlan_ip, usb_ip
+# ---------------------------------------------------------------------------
+# Leitor de Eventos de Entrada (Botões Físicos + Touchscreen Multi-Touch)
+# ---------------------------------------------------------------------------
+class InputReader:
+    EV_SYN = 0
+    EV_KEY = 1
+    EV_ABS = 3
 
+    KEY_VOLUMEDOWN = 114
+    KEY_VOLUMEUP = 115
+    KEY_POWER = 116
+    BTN_TOUCH = 330
 
-def get_mem_disk():
-    mem_total = 3840
-    mem_avail = 3400
-    swap_total = 2048
-    swap_free = 2048
-    try:
-        info = {}
-        with open("/proc/meminfo") as f:
-            for line in f:
-                k, v = line.split(":", 1)
-                info[k.strip()] = int(v.strip().split()[0]) // 1024
-        mem_total = info.get("MemTotal", 3840)
-        mem_avail = info.get("MemAvailable", 3400)
-        swap_total = info.get("SwapTotal", 2048)
-        swap_free = info.get("SwapFree", 2048)
-    except Exception:
-        pass
-    du = shutil.disk_usage("/")
-    disk_total_gb = du.total / (1024 ** 3)
-    disk_free_gb = du.free / (1024 ** 3)
-    disk_pct = 100.0 * (du.total - du.free) / max(1, du.total)
-    return mem_total, mem_avail, swap_total, swap_free, disk_total_gb, disk_free_gb, disk_pct
+    ABS_X = 0x00
+    ABS_Y = 0x01
+    ABS_MT_SLOT = 0x2F
+    ABS_MT_POSITION_X = 0x35
+    ABS_MT_POSITION_Y = 0x36
+    ABS_MT_TRACKING_ID = 0x39
 
+    EV_STRUCT = struct.Struct("llHHi")  # 24 bytes em ARM64
 
-def get_uptime_str():
-    try:
-        with open("/proc/uptime") as f:
-            sec = int(float(f.read().split()[0]))
-        d = sec // 86400
-        h = (sec % 86400) // 3600
-        m = (sec % 3600) // 60
-        return f"{d}d {h}h {m}m" if d else f"{h}h {m}min"
-    except Exception:
-        return "0h 1min"
+    def __init__(self, screen_w=1080, screen_h=2520):
+        self.screen_w = screen_w
+        self.screen_h = screen_h
+        self.fds = []
+        self.touch_max_x = screen_w
+        self.touch_max_y = screen_h
+        self._touch_active = False
+        self._slot = 0
+        self._start_x = 0
+        self._start_y = 0
+        self._cur_x = 0
+        self._cur_y = 0
+        self._has_xy = False
+        self._open_devices()
 
-
-def render_dashboard(ui):
-    ui.clear(C_BG)
-    host = socket.gethostname().upper()
-    is_kane = "KANE" in host
-    title = "KANE SERVER OS" if is_kane else "A51 SERVER OS"
-    sub = "DEBIAN 13 ARM64 NATIVO - MOTOROLA ONE VISION" if is_kane else "DEBIAN 13 ARM64 NATIVO - GALAXY A51"
-
-    # 1. Header Card
-    ui.card(40, 60, 1000, 240, C_CARD, C_BORDER, C_ACCENT)
-    ui.text(80, 95, title, C_TXT, C_CARD, scale=5)
-    ui.text(80, 155, sub, C_CYAN, C_CARD, scale=2)
-    ui.rect(80, 200, 740, 64, C_OK_BG)
-    ui.rect(80, 200, 10, 64, C_OK)
-    ui.text(110, 220, "SISTEMA ONLINE E OPERANDO 100%", C_OK, C_OK_BG, scale=3)
-
-    # Ler sensores.json
-    sen = {}
-    try:
-        with open("/srv/a51-dash/sensores.json") as f:
-            sen = json.load(f)
-    except Exception:
-        pass
-
-    ssid, wlan_ip, usb_ip = get_net_info()
-    cpu = ui.cpu_pct()
-    mem_t, mem_a, sw_t, sw_f, d_tot, d_free, d_pct = get_mem_disk()
-    mem_used = mem_t - mem_a
-    mem_pct = 100.0 * mem_used / max(1, mem_t)
-
-    # 2. Card Rede & Acesso
-    ui.card(40, 330, 1000, 390, C_CARD, C_BORDER, C_CYAN)
-    ui.text(80, 358, "REDE WI-FI & ACESSO REMOTO", C_CYAN, C_CARD, scale=3)
-    ui.text(80, 415, f"WI-FI (wlan0) : {ssid}", C_OK if wlan_ip != "Sem IP" else C_WARN, C_CARD, scale=3)
-    ui.text(80, 468, f"IP NA REDE    : {wlan_ip}", C_TXT, C_CARD, scale=4)
-    ui.text(80, 532, f"PAINEL WEB    : http://{wlan_ip}/", C_ACCENT, C_CARD, scale=3)
-    ui.text(80, 582, f"ACESSO SSH    : ssh server@{wlan_ip}", C_ACCENT2, C_CARD, scale=3)
-    ui.text(80, 632, f"CONSOLE USB   : {usb_ip} (ttyGS0 root)", C_MUT, C_CARD, scale=3)
-
-    # 3. Card Recursos do Sistema
-    ui.card(40, 750, 1000, 540, C_CARD, C_BORDER, C_ACCENT2)
-    ui.text(80, 778, "RECURSOS DO SISTEMA (SEM ANDROID)", C_ACCENT2, C_CARD, scale=3)
-
-    ui.text(80, 835, f"CPU (8 Nucleos Exynos) : {cpu:4.1f}% em uso", C_TXT, C_CARD, scale=3)
-    ui.bar(80, 875, 900, 28, max(2.0, cpu), C_OK if cpu < 70 else C_WARN)
-
-    ui.text(80, 925, f"RAM Livre : {mem_a} MB livres de {mem_t} MB ({mem_pct:.0f}% usado)", C_TXT, C_CARD, scale=3)
-    ui.bar(80, 965, 900, 28, mem_pct, C_ACCENT if mem_pct < 80 else C_WARN)
-
-    ui.text(80, 1015, f"Disco UFS : {d_free:.0f} GB livres de {d_tot:.0f} GB ({d_pct:.1f}% usado)", C_TXT, C_CARD, scale=3)
-    ui.bar(80, 1055, 900, 28, max(2.0, d_pct), C_CYAN)
-
-    sw_used = sw_t - sw_f
-    ui.text(80, 1110, f"Swap ZRAM : {sw_t} MB ativo ({sw_used} MB em uso)", C_MUT, C_CARD, scale=3)
-    ui.text(80, 1160, f"Uptime    : Ligado ha {get_uptime_str()}", C_OK, C_CARD, scale=3)
-    ui.text(80, 1210, f"Kernel    : {os.uname().release[:28]}", C_MUT, C_CARD, scale=2)
-
-    # 4. Card Temperaturas & Bateria
-    ui.card(40, 1320, 1000, 410, C_CARD, C_BORDER, C_OK)
-    ui.text(80, 1348, "SENSORES TERMICOS & BATERIA", C_OK, C_CARD, scale=3)
-    temps = {t.get("nome"): t.get("c", 0) for t in sen.get("temps", [])}
-    t_big = temps.get("BIG", 0)
-    t_lit = temps.get("LITTLE", 0)
-    t_gpu = temps.get("G3D", 0)
-    t_isp = temps.get("ISP", 0)
-    ui.text(80, 1408, f"CPU BIG (A73) : {t_big:2d} C    CPU LITTLE (A53) : {t_lit:2d} C", C_TXT, C_CARD, scale=3)
-    ui.text(80, 1460, f"GPU MALI-G72  : {t_gpu:2d} C    PROCESSADOR ISP  : {t_isp:2d} C", C_TXT, C_CARD, scale=3)
-
-    bat = sen.get("bateria", {})
-    b_pct = bat.get("pct", 100)
-    b_c = bat.get("c", 30)
-    b_st = bat.get("status", "Charging")
-    ui.text(80, 1525, f"BATERIA       : {b_pct}% ({b_c} C) - {b_st}", C_OK, C_CARD, scale=3)
-    ui.bar(80, 1570, 900, 32, b_pct, C_OK if b_pct >= 30 else C_WARN)
-    ui.text(80, 1625, "Protecao ativa: servidor 24/7 monitorado", C_MUT, C_CARD, scale=2)
-
-    # 5. Card Serviços Supervisionados (runit)
-    svcs = sen.get("servicos", [])
-    ok_cnt = sum(1 for s in svcs if s.get("ok"))
-    tot_cnt = len(svcs)
-    ui.card(40, 1760, 1000, 560, C_CARD, C_BORDER, C_ACCENT)
-    ui.text(80, 1788, f"SERVICOS RUNIT ({ok_cnt}/{tot_cnt} ONLINE)", C_ACCENT, C_CARD, scale=3)
-
-    for idx, s in enumerate(svcs[:12]):
-        col = idx % 2
-        row = idx // 2
-        sx = 80 + col * 470
-        sy = 1855 + row * 68
-        is_ok = s.get("ok", False)
-        badge_c = C_OK if is_ok else C_BAD
-        ui.rect(sx, sy, 86, 44, badge_c)
-        ui.text(sx + 14, sy + 10, "OK" if is_ok else "ER", C_BG, badge_c, scale=3)
-        ui.text(sx + 104, sy + 10, s.get("nome", "")[:14], C_TXT, C_CARD, scale=3)
-
-    # 6. Rodapé
-    now_str = time.strftime("%d/%m/%Y %H:%M:%S")
-    ui.text(50, 2360, f"ATUALIZADO: {now_str}", C_MUT, C_BG, scale=3)
-    ui.text(50, 2410, "BOTAO POWER: LIGA/DESLIGA TELA  |  VOL +/-: BRILHO", C_CYAN, C_BG, scale=2)
-
-    ui.flush()
-
-
-def open_key_devices():
-    fds = []
-    for p in glob.glob("/dev/input/event*"):
-        try:
-            fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
-            fds.append(fd)
-        except Exception:
-            pass
-    return fds
-
-
-def main():
-    ui = FramebufferUI()
-    ui.set_backlight(True, 75)
-    render_dashboard(ui)
-
-    key_fds = open_key_devices()
-    ev_struct = struct.Struct("llHHi")  # timeval (16B on 64-bit), type (2B), code (2B), value (4B) = 24B
-
-    last_draw = time.time()
-    while True:
-        r, _, _ = select.select(key_fds, [], [], 5.0)
-        toggled = False
-        for fd in r:
+    def _open_devices(self):
+        for p in sorted(glob.glob("/dev/input/event*")):
             try:
-                data = os.read(fd, 24 * 16)
-                for off in range(0, len(data) - 23, 24):
-                    _, _, ev_type, ev_code, ev_val = ev_struct.unpack_from(data, off)
-                    if ev_type == 1 and ev_val == 1:  # EV_KEY keydown
-                        if ev_code == 116:  # KEY_POWER
-                            ui.set_backlight(not ui.screen_on)
-                            toggled = True
-                        elif ev_code == 115 and ui.screen_on:  # KEY_VOLUMEUP
-                            ui.set_backlight(True, ui.brightness + 30)
-                        elif ev_code == 114 and ui.screen_on:  # KEY_VOLUMEDOWN
-                            ui.set_backlight(True, ui.brightness - 30)
+                fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+                self.fds.append(fd)
+                # Tentar ler limites do touchscreen se suportar ABS_MT_POSITION_X/Y
+                try:
+                    buf_x = bytearray(24)
+                    buf_y = bytearray(24)
+                    fcntl.ioctl(fd, 0x80184540 + self.ABS_MT_POSITION_X, buf_x)
+                    fcntl.ioctl(fd, 0x80184540 + self.ABS_MT_POSITION_Y, buf_y)
+                    _, _, mx, _, _, _ = struct.unpack("6i", buf_x)
+                    _, _, my, _, _, _ = struct.unpack("6i", buf_y)
+                    if mx > 100 and my > 100:
+                        self.touch_max_x = mx
+                        self.touch_max_y = my
+                except Exception:
+                    pass
             except Exception:
                 pass
 
+    def poll(self, timeout=1.0):
+        """Retorna lista de eventos normalizados: ('power',), ('vol', +1/-1), ('tap', x, y), ('swipe', +1/-1)."""
+        events = []
+        if not self.fds:
+            time.sleep(timeout)
+            return events
+        r, _, _ = select.select(self.fds, [], [], timeout)
+        for fd in r:
+            try:
+                data = os.read(fd, 24 * 64)
+            except Exception:
+                continue
+            for off in range(0, len(data) - 23, 24):
+                _, _, et, ec, ev = self.EV_STRUCT.unpack_from(data, off)
+                if et == self.EV_KEY:
+                    if ev == 1:
+                        if ec == self.KEY_POWER:
+                            events.append(("power",))
+                        elif ec == self.KEY_VOLUMEUP:
+                            events.append(("vol", +1))
+                        elif ec == self.KEY_VOLUMEDOWN:
+                            events.append(("vol", -1))
+                        elif ec == self.BTN_TOUCH:
+                            self._touch_active = True
+                            self._has_xy = False
+                    elif ev == 0 and ec == self.BTN_TOUCH:
+                        self._emit_touch_end(events)
+                elif et == self.EV_ABS:
+                    if ec == self.ABS_MT_SLOT:
+                        self._slot = ev
+                    elif self._slot == 0:
+                        if ec == self.ABS_MT_TRACKING_ID:
+                            if ev >= 0:
+                                self._touch_active = True
+                                self._has_xy = False
+                            else:
+                                self._emit_touch_end(events)
+                        elif ec in (self.ABS_MT_POSITION_X, self.ABS_X):
+                            sx = int(ev * self.screen_w / max(1, self.touch_max_x))
+                            self._cur_x = sx
+                            if not self._has_xy:
+                                self._start_x = sx
+                        elif ec in (self.ABS_MT_POSITION_Y, self.ABS_Y):
+                            sy = int(ev * self.screen_h / max(1, self.touch_max_y))
+                            self._cur_y = sy
+                            if not self._has_xy:
+                                self._start_y = sy
+                                self._has_xy = True
+        return events
+
+    def _emit_touch_end(self, events):
+        if not self._touch_active:
+            return
+        self._touch_active = False
+        if not self._has_xy:
+            return
+        dx = self._cur_x - self._start_x
+        dy = self._cur_y - self._start_y
+        if abs(dx) >= 120 and abs(dx) > abs(dy) * 1.35:
+            # Swipe para esquerda (dx < 0) avança aba (+1); para direita volta (-1)
+            events.append(("swipe", +1 if dx < 0 else -1))
+        elif abs(dx) < 85 and abs(dy) < 85:
+            events.append(("tap", self._cur_x, self._cur_y))
+
+
+# ---------------------------------------------------------------------------
+# Modo Prévia & Loop Principal
+# ---------------------------------------------------------------------------
+def run_preview(out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    fb = FramebufferDevice(preview_mode=True)
+    collector = DataCollector()
+    ui = NOCUI(fb, collector)
+    data = collector.collect(force_mac=True)
+    time.sleep(0.15)
+    data = collector.collect(force_mac=False)
+
+    tabs = ui.available_tabs(data)
+    saved = []
+    for t in tabs:
+        ui.active_tab = t["id"]
+        ui.detail_modal = None
+        img = ui.render(data)
+        p = os.path.join(out_dir, f"tab_{t['id']}.png")
+        img.convert("RGB").save(p)
+        saved.append(p)
+
+    # Prévia também do modal de detalhes de um monitor (se houver)
+    if data["kuma"]["monitors"]:
+        ui.active_tab = "saude"
+        ui.detail_modal = {"kind": "monitor", "data": data["kuma"]["monitors"][0]}
+        img = ui.render(data)
+        p = os.path.join(out_dir, "modal_monitor.png")
+        img.convert("RGB").save(p)
+        saved.append(p)
+
+    for p in saved:
+        print(p)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Mobile Server OS — Painel NOC no framebuffer")
+    parser.add_argument("--preview", metavar="DIR", help="Renderiza prévias PNG das abas e sai")
+    args = parser.parse_args()
+    if args.preview:
+        run_preview(args.preview)
+        return
+
+    fb = FramebufferDevice(preview_mode=False)
+    collector = DataCollector()
+    ui = NOCUI(fb, collector)
+    inp = InputReader(fb.w, fb.h)
+
+    fb.set_backlight(True, 90)
+    data = collector.collect(force_mac=True)
+    fb.flush_image(ui.render(data))
+    last_draw = time.time()
+    last_collect = time.time()
+
+    while True:
+        # Quando a tela está apagada, bloqueia até um botão ser pressionado (0% CPU)
+        timeout = 1.0 if fb.screen_on else 60.0
+        evts = inp.poll(timeout=timeout)
+        dirty = False
+        force_refresh = False
+
+        for ev in evts:
+            kind = ev[0]
+            if kind == "power":
+                fb.set_backlight(not fb.screen_on)
+                if fb.screen_on:
+                    force_refresh = True
+                    dirty = True
+            elif kind == "vol":
+                delta = ev[1] * 30
+                if not fb.screen_on and delta > 0:
+                    fb.set_backlight(True)
+                    force_refresh = True
+                    dirty = True
+                elif fb.screen_on:
+                    fb.set_backlight(True, fb.brightness + delta)
+                    pct = int(round(100 * fb.brightness / 255))
+                    ui.show_toast(f"Brilho: {pct}%")
+                    dirty = True
+            elif fb.screen_on and kind == "tap":
+                res = ui.handle_tap(ev[1], ev[2], data)
+                if res == "refresh":
+                    force_refresh = True
+                    dirty = True
+                elif res:
+                    dirty = True
+            elif fb.screen_on and kind == "swipe":
+                if ui.handle_swipe(ev[1], data):
+                    dirty = True
+
+        if not fb.screen_on:
+            continue
+
         now = time.time()
-        if ui.screen_on and (toggled or (now - last_draw >= 5.0)):
-            render_dashboard(ui)
+        # Rotação automática opcional (quando ativa e sem modal aberto)
+        if ui.auto_rotate and not ui.detail_modal and (now - ui.last_rotate_ts >= ui.auto_rotate_sec):
+            ui.handle_swipe(+1, data)
+            dirty = True
+
+        # Atualizar dados a cada 5s (ou sob demanda)
+        if force_refresh or (now - last_collect >= 5.0):
+            data = collector.collect(force_mac=force_refresh)
+            last_collect = now
+            dirty = True
+
+        # Limpar toast expirado
+        if ui.toast_text and now >= ui.toast_until:
+            ui.toast_text = ""
+            dirty = True
+
+        if dirty or (now - last_draw >= 5.0):
+            fb.flush_image(ui.render(data))
             last_draw = now
 
 
