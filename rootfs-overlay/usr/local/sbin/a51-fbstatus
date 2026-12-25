@@ -2336,6 +2336,8 @@ class InputReader:
     EV_KEY = 1
     EV_ABS = 3
 
+    SYN_REPORT = 0
+
     KEY_VOLUMEDOWN = 114
     KEY_VOLUMEUP = 115
     KEY_POWER = 116
@@ -2354,37 +2356,110 @@ class InputReader:
         self.screen_w = screen_w
         self.screen_h = screen_h
         self.fds = []
+        self.touch_fds = set()
         self.touch_max_x = screen_w
         self.touch_max_y = screen_h
-        self._touch_active = False
+
+        # Estado Multi-Touch processado por frame (SYN_REPORT)
         self._slot = 0
-        self._start_x = 0
-        self._start_y = 0
-        self._cur_x = 0
-        self._cur_y = 0
-        self._has_xy = False
+        self._seen_tid = False
+        self._tid_down = False
+        self._btn_down = False
+        self._prev_down = False
+        self._cur_x = screen_w // 2
+        self._cur_y = screen_h // 2
+        self._start_x = self._cur_x
+        self._start_y = self._cur_y
         self._open_devices()
+
+    def _device_name(self, fd):
+        buf = bytearray(128)
+        try:
+            fcntl.ioctl(fd, 0x80804506, buf)  # EVIOCGNAME(128)
+            return buf.split(b"\x00", 1)[0].decode("utf-8", "ignore")
+        except Exception:
+            return ""
 
     def _open_devices(self):
         for p in sorted(glob.glob("/dev/input/event*")):
             try:
                 fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
-                self.fds.append(fd)
-                # Tentar ler limites do touchscreen se suportar ABS_MT_POSITION_X/Y
-                try:
-                    buf_x = bytearray(24)
-                    buf_y = bytearray(24)
-                    fcntl.ioctl(fd, 0x80184540 + self.ABS_MT_POSITION_X, buf_x)
-                    fcntl.ioctl(fd, 0x80184540 + self.ABS_MT_POSITION_Y, buf_y)
-                    _, _, mx, _, _, _ = struct.unpack("6i", buf_x)
-                    _, _, my, _, _, _ = struct.unpack("6i", buf_y)
-                    if mx > 100 and my > 100:
-                        self.touch_max_x = mx
-                        self.touch_max_y = my
-                except Exception:
-                    pass
+            except Exception:
+                continue
+            name = self._device_name(fd).lower()
+            is_touch = False
+            # Verifica se suporta ABS_MT_POSITION_X/Y (touchscreen)
+            try:
+                buf_x = bytearray(24)
+                buf_y = bytearray(24)
+                fcntl.ioctl(fd, 0x80184540 + self.ABS_MT_POSITION_X, buf_x)
+                fcntl.ioctl(fd, 0x80184540 + self.ABS_MT_POSITION_Y, buf_y)
+                vx, _, mx, _, _, _ = struct.unpack("6i", buf_x)
+                vy, _, my, _, _, _ = struct.unpack("6i", buf_y)
+                if mx > 100 and my > 100:
+                    is_touch = True
+                    self.touch_max_x = mx
+                    self.touch_max_y = my
+                    if 0 <= vx <= mx:
+                        self._cur_x = int(vx * self.screen_w / max(1, mx))
+                    if 0 <= vy <= my:
+                        self._cur_y = int(vy * self.screen_h / max(1, my))
             except Exception:
                 pass
+
+            is_keys = ("gpio" in name) or ("key" in name) or ("pwr" in name) or ("button" in name)
+            if is_touch:
+                self.fds.append(fd)
+                self.touch_fds.add(fd)
+            elif is_keys:
+                self.fds.append(fd)
+            else:
+                # Ignora sensores capacitivos/headset que não são botões nem touch
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+
+    def feed_event(self, et, ec, ev, is_touch_fd, events):
+        if et == self.EV_KEY:
+            if ec == self.KEY_POWER and ev == 1:
+                events.append(("power",))
+            elif ec == self.KEY_VOLUMEUP and ev == 1:
+                events.append(("vol", +1))
+            elif ec == self.KEY_VOLUMEDOWN and ev == 1:
+                events.append(("vol", -1))
+            elif ec == self.BTN_TOUCH and is_touch_fd:
+                self._btn_down = (ev != 0)
+                if ev == 0:
+                    self._tid_down = False
+        elif et == self.EV_ABS and is_touch_fd:
+            if ec == self.ABS_MT_SLOT:
+                self._slot = ev
+            elif self._slot == 0:
+                if ec == self.ABS_MT_TRACKING_ID:
+                    self._seen_tid = True
+                    self._tid_down = (ev >= 0)
+                    if ev < 0:
+                        self._btn_down = False
+                elif ec in (self.ABS_MT_POSITION_X, self.ABS_X):
+                    self._cur_x = max(0, min(self.screen_w, int(ev * self.screen_w / max(1, self.touch_max_x))))
+                elif ec in (self.ABS_MT_POSITION_Y, self.ABS_Y):
+                    self._cur_y = max(0, min(self.screen_h, int(ev * self.screen_h / max(1, self.touch_max_y))))
+        elif et == self.EV_SYN and ec == self.SYN_REPORT and is_touch_fd:
+            now_down = self._tid_down or self._btn_down
+            if not self._prev_down and now_down:
+                # Início do toque (usa X/Y já recebidos neste frame SYN_REPORT)
+                self._start_x = self._cur_x
+                self._start_y = self._cur_y
+            elif self._prev_down and not now_down:
+                # Fim do toque -> classifica tap ou swipe
+                dx = self._cur_x - self._start_x
+                dy = self._cur_y - self._start_y
+                if abs(dx) >= 130 and abs(dx) > abs(dy) * 1.35:
+                    events.append(("swipe", +1 if dx < 0 else -1))
+                elif abs(dx) < 120 and abs(dy) < 120:
+                    events.append(("tap", self._cur_x, self._cur_y))
+            self._prev_down = now_down
 
     def poll(self, timeout=1.0):
         """Retorna lista de eventos normalizados: ('power',), ('vol', +1/-1), ('tap', x, y), ('swipe', +1/-1)."""
@@ -2394,61 +2469,15 @@ class InputReader:
             return events
         r, _, _ = select.select(self.fds, [], [], timeout)
         for fd in r:
+            is_touch = fd in self.touch_fds
             try:
                 data = os.read(fd, 24 * 64)
             except Exception:
                 continue
             for off in range(0, len(data) - 23, 24):
                 _, _, et, ec, ev = self.EV_STRUCT.unpack_from(data, off)
-                if et == self.EV_KEY:
-                    if ev == 1:
-                        if ec == self.KEY_POWER:
-                            events.append(("power",))
-                        elif ec == self.KEY_VOLUMEUP:
-                            events.append(("vol", +1))
-                        elif ec == self.KEY_VOLUMEDOWN:
-                            events.append(("vol", -1))
-                        elif ec == self.BTN_TOUCH:
-                            self._touch_active = True
-                            self._has_xy = False
-                    elif ev == 0 and ec == self.BTN_TOUCH:
-                        self._emit_touch_end(events)
-                elif et == self.EV_ABS:
-                    if ec == self.ABS_MT_SLOT:
-                        self._slot = ev
-                    elif self._slot == 0:
-                        if ec == self.ABS_MT_TRACKING_ID:
-                            if ev >= 0:
-                                self._touch_active = True
-                                self._has_xy = False
-                            else:
-                                self._emit_touch_end(events)
-                        elif ec in (self.ABS_MT_POSITION_X, self.ABS_X):
-                            sx = int(ev * self.screen_w / max(1, self.touch_max_x))
-                            self._cur_x = sx
-                            if not self._has_xy:
-                                self._start_x = sx
-                        elif ec in (self.ABS_MT_POSITION_Y, self.ABS_Y):
-                            sy = int(ev * self.screen_h / max(1, self.touch_max_y))
-                            self._cur_y = sy
-                            if not self._has_xy:
-                                self._start_y = sy
-                                self._has_xy = True
+                self.feed_event(et, ec, ev, is_touch, events)
         return events
-
-    def _emit_touch_end(self, events):
-        if not self._touch_active:
-            return
-        self._touch_active = False
-        if not self._has_xy:
-            return
-        dx = self._cur_x - self._start_x
-        dy = self._cur_y - self._start_y
-        if abs(dx) >= 120 and abs(dx) > abs(dy) * 1.35:
-            # Swipe para esquerda (dx < 0) avança aba (+1); para direita volta (-1)
-            events.append(("swipe", +1 if dx < 0 else -1))
-        elif abs(dx) < 85 and abs(dy) < 85:
-            events.append(("tap", self._cur_x, self._cur_y))
 
 
 # ---------------------------------------------------------------------------
@@ -2541,13 +2570,24 @@ def main():
                     dirty = True
             elif fb.screen_on and kind == "tap":
                 res = ui.handle_tap(ev[1], ev[2], data)
+                try:
+                    with open("/tmp/fbstatus-last-touch.txt", "w") as tf:
+                        tf.write(f"{time.strftime('%H:%M:%S')} tap x={ev[1]} y={ev[2]} tab={ui.active_tab} res={res}\n")
+                except Exception:
+                    pass
                 if res == "refresh":
                     force_refresh = True
                     dirty = True
                 elif res:
                     dirty = True
             elif fb.screen_on and kind == "swipe":
-                if ui.handle_swipe(ev[1], data):
+                res = ui.handle_swipe(ev[1], data)
+                try:
+                    with open("/tmp/fbstatus-last-touch.txt", "w") as tf:
+                        tf.write(f"{time.strftime('%H:%M:%S')} swipe dir={ev[1]} tab={ui.active_tab} res={res}\n")
+                except Exception:
+                    pass
+                if res:
                     dirty = True
 
         if not fb.screen_on:
