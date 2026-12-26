@@ -13,9 +13,11 @@ A modern, read-only web dashboard for the A51 server: usage gauges, per-core CPU
 
 | Piece | What it does | Cost (measured) |
 |---|---|---|
-| `dashboard/index.html` | a single page (HTML/CSS/JS, no external libraries, works offline on the LAN) | — |
+| `dashboard/index.html` | a single page (HTML/CSS/JS, no external libraries, works offline on the LAN) — includes optional 24/7 power & LAN topology section when `/power.json` is present | — |
 | `busybox httpd` (`/etc/sv/dash`) | serves the page on port 80 and drops privileges to user `server` | ~0.5 MB |
 | `dash-sensores` (`/etc/sv/dash-sensores`) | every 5 s writes `sensores.json`: temperatures and battery read from `/sys`, service states from `sv status` | negligible |
+| `power-watch` (`/etc/sv/power-watch`) | optional 24/7 power-outage & connectivity detector (AC/USB + battery + router ping + external DNS ping); persists events in `/var/lib/a51-power-watch/events.jsonl` and publishes `/srv/a51-dash/power.json` | ~13 MB, 0.1% CPU |
+| `fbstatus` (`/etc/sv/fbstatus`) | interactive multi-tab NOC UI on the phone's physical screen (`/dev/fb0`) with touchscreen/swipe navigation, sparklines, Eco auto-dim/auto-sleep with wake-on-alert, and 2-tap service restart (requires `python3-pil`) | ~54 MB, ~3.5% CPU (0% asleep) |
 | Glances (`/etc/sv/glances`) | CPU/RAM/swap/disk/network API on port 61208 (CORS enabled) | ~55 MB, ~1% CPU |
 
 Why not use Glances' own UI or psutil for sensors? On this phone psutil reports the Samsung battery as 0% and does not see

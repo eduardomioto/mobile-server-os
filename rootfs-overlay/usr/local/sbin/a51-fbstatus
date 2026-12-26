@@ -19,6 +19,7 @@ Recursos:
       a51-fbstatus --preview /tmp/fb-preview
 """
 import argparse
+from collections import deque
 from datetime import datetime, timezone
 import fcntl
 import glob
@@ -230,6 +231,11 @@ class DataCollector:
         self._cached_mac_ts = 0.0
         self._cached_tailscale = None
         self._cached_tailscale_ts = 0.0
+        # Buffers circulares em memória para sparklines (~30 min a cada 30s)
+        self.hist_cpu = deque(maxlen=60)
+        self.hist_temp = deque(maxlen=60)
+        self.hist_wan = deque(maxlen=60)
+        self._last_hist_ts = 0.0
 
     def cpu_pct(self):
         try:
@@ -553,24 +559,58 @@ class DataCollector:
 
     def collect(self, force_mac=False):
         sen = self.sensores()
+        cpu_v = self.cpu_pct()
+        temps = {t.get("nome"): t.get("c", 0) for t in sen.get("temps", [])}
+        pw = self.power_watch()
+
+        # Registra ponto nos sparklines a cada 20s (ou no primeiro sample)
+        now_ts = time.time()
+        if not self.hist_cpu or (now_ts - self._last_hist_ts >= 20.0):
+            self.hist_cpu.append(round(cpu_v, 1))
+            t_big = temps.get("BIG", temps.get("LITTLE", 0))
+            self.hist_temp.append(float(t_big))
+            dns_tgs = ((pw.get("dns") or {}).get("targets") or {})
+            dns_ms = [v.get("ms") for v in dns_tgs.values() if v.get("ok") and v.get("ms") is not None]
+            rot_ms = (pw.get("router") or {}).get("ms")
+            wan_val = float(min(dns_ms)) if dns_ms else (float(rot_ms) if rot_ms is not None else 0.0)
+            self.hist_wan.append(round(wan_val, 1))
+            self._last_hist_ts = now_ts
+
         return {
             "host": socket.gethostname().upper(),
             "kernel": os.uname().release,
             "now": time.strftime("%H:%M"),
             "now_full": time.strftime("%d/%m %H:%M:%S"),
-            "cpu": self.cpu_pct(),
+            "cpu": cpu_v,
             "load": self.load_avg(),
             "uptime_s": self.uptime_sec(),
             "md": self.mem_disk(),
             "net": self.net_info(),
-            "temps": {t.get("nome"): t.get("c", 0) for t in sen.get("temps", [])},
+            "temps": temps,
             "bat": sen.get("bateria") or {"pct": 0, "status": "Unknown", "c": 0, "limite": 0},
             "services": self.runit_services(),
             "sentinel": self.sentinel(),
             "kuma": self.kuma(),
             "mac": self.mac_status(force=force_mac),
-            "pw": self.power_watch(),
+            "pw": pw,
+            "hist": {
+                "cpu": list(self.hist_cpu),
+                "temp": list(self.hist_temp),
+                "wan": list(self.hist_wan),
+            },
         }
+
+    def restart_service(self, svc_name):
+        if not svc_name or svc_name == "fbstatus" or "/" in svc_name or ".." in svc_name:
+            return False, "Serviço protegido"
+        svc_path = os.path.join(SERVICE_DIR, svc_name)
+        if not os.path.exists(svc_path):
+            return False, "Serviço não encontrado"
+        try:
+            proc = subprocess.run(["sv", "restart", svc_path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=8, text=True)
+            return proc.returncode == 0, (proc.stdout or "").strip()
+        except Exception as exc:
+            return False, str(exc)
 
 
 # ---------------------------------------------------------------------------
@@ -655,8 +695,13 @@ class NOCUI:
         self.auto_rotate = False
         self.auto_rotate_sec = 15
         self.last_rotate_ts = time.time()
-        self.detail_modal = None  # dict ou None
-        self.hitboxes = []        # lista de (x0, y0, x1, y1, action, payload)
+        self.eco_mode = "dim"          # off | dim (2m) | sleep (5m)
+        self.user_brightness = fb.brightness
+        self.is_dimmed = False
+        self.last_interaction_ts = time.time()
+        self.detail_modal = None       # dict ou None
+        self.confirm_restart_svc = None
+        self.hitboxes = []             # lista de (x0, y0, x1, y1, action, payload)
         self.toast_text = ""
         self.toast_until = 0.0
 
@@ -698,6 +743,44 @@ class NOCUI:
             d.rounded_rectangle([x, y, x + fw, y + h], radius=r, fill=fg)
         elif fw > 0:
             d.rounded_rectangle([x, y, x + h, y + h], radius=r, fill=fg)
+
+    def draw_sparkline(self, d, x, y, w, h, values, line_col, min_v=0.0, max_v=None):
+        """Desenha mini-gráfico de linha com preenchimento suave e ponto atual destacado."""
+        d.rounded_rectangle([x, y, x + w, y + h], radius=10, fill=(10, 16, 28, 255), outline=BORDER, width=1)
+        if not values:
+            return
+        ix0, iy0 = x + 8, y + 8
+        iw, ih = max(10, w - 16), max(10, h - 16)
+        lo = min_v if min_v is not None else min(values)
+        hi = max_v if max_v is not None else max(values)
+        if hi <= lo:
+            hi = lo + 1.0
+        else:
+            # Folga de 12% no topo para a curva respirar
+            if max_v is None:
+                hi = max(hi * 1.12, lo + 5.0)
+
+        if len(values) == 1:
+            vy = iy0 + ih - int(ih * max(0.0, min(1.0, (values[0] - lo) / (hi - lo))))
+            d.line([(ix0, vy), (ix0 + iw, vy)], fill=line_col, width=2)
+            d.ellipse([ix0 + iw - 5, vy - 5, ix0 + iw + 5, vy + 5], fill=line_col)
+            return
+
+        pts = []
+        n = len(values)
+        for i, v in enumerate(values):
+            px = ix0 + int(iw * i / (n - 1))
+            norm = max(0.0, min(1.0, (v - lo) / (hi - lo)))
+            py = iy0 + ih - int(ih * norm)
+            pts.append((px, py))
+
+        # Polígono de área suave sob a linha
+        fill_col = (line_col[0], line_col[1], line_col[2], 38)
+        poly = [(pts[0][0], iy0 + ih)] + pts + [(pts[-1][0], iy0 + ih)]
+        d.polygon(poly, fill=fill_col)
+        d.line(pts, fill=line_col, width=3, joint="curve")
+        lx, ly = pts[-1]
+        d.ellipse([lx - 5, ly - 5, lx + 5, ly + 5], fill=line_col)
 
     # --- Ícones vetoriais limpos para a barra inferior ---
     def draw_icon(self, d, kind, cx, cy, color):
@@ -1073,15 +1156,15 @@ class NOCUI:
 
         y += net_h + 24
 
-        # 5. Card Resumo Sentinela 24/7 & Watchdog (preenche com informação útil quando há espaço)
-        ctrl_reserve = 148
-        if (bottom_y - y - ctrl_reserve) >= 200 and (data["sentinel"]["present"] or mac["present"]):
-            sw_h = min(230, bottom_y - y - ctrl_reserve - 22)
-            self.rrect(d, x, y, w, sw_h, r=28)
-            d.text((x + 32, y + 22), "SENTINELA 24/7 & WATCHDOG", font=font("bold", 26), fill=SKY)
+        # 5. Card Resumo Sentinela 24/7 & Watchdog (compacto) + Sparklines de Tendência
+        ctrl_reserve = 140
+        if (bottom_y - y - ctrl_reserve) >= 190 and (data["sentinel"]["present"] or mac["present"]):
+            sw_h = 198
+            self.rrect(d, x, y, w, sw_h, r=26)
+            d.text((x + 32, y + 18), "SENTINELA 24/7 & WATCHDOG", font=font("bold", 24), fill=SKY)
 
             # Linha 1: Sentinela
-            ry1 = y + 72
+            ry1 = y + 62
             if sen:
                 s_fg, s_bg, s_bd = BAD, BAD_BG, BAD_BD
                 s_badge = f"{len(sen)} ALERTA" if len(sen) == 1 else f"{len(sen)} ALERTAS"
@@ -1091,12 +1174,12 @@ class NOCUI:
                 s_badge = "OK"
                 s_msg = "Sentinela 24/7: nenhum incidente ativo"
             self.pill(d, x + 32, ry1, s_badge, s_fg, s_bg, s_bd, size=20, px=16, py=6)
-            d.text((x + 210, ry1 + 5), trunc(d, s_msg, font("reg", 24), w - 242), font=font("reg", 24), fill=TXT if sen else TXT_SEC)
-            self.hit(x + 16, ry1 - 6, x + w - 16, ry1 + 52, "tab", "saude")
+            d.text((x + 210, ry1 + 5), trunc(d, s_msg, font("reg", 23), w - 242), font=font("reg", 23), fill=TXT if sen else TXT_SEC)
+            self.hit(x + 16, ry1 - 6, x + w - 16, ry1 + 48, "tab", "saude")
 
             # Linha 2: Watchdog Mac mini
             if mac["present"]:
-                ry2 = ry1 + 66
+                ry2 = ry1 + 60
                 wd_alerts = mac.get("watchdog_alerts") or []
                 wd_warn = [a for a in wd_alerts if a["sev"] in ("crit", "warn")]
                 if not mac["online"]:
@@ -1109,36 +1192,80 @@ class NOCUI:
                     w_fg, w_bg, w_bd, w_badge = OK, OK_BG, OK_BD, "OK"
                     w_msg = "Watchdog Mac mini sem anomalias"
                 self.pill(d, x + 32, ry2, w_badge, w_fg, w_bg, w_bd, size=20, px=16, py=6)
-                d.text((x + 210, ry2 + 5), trunc(d, w_msg, font("reg", 24), w - 242), font=font("reg", 24), fill=TXT if wd_warn or not mac["online"] else TXT_SEC)
-                self.hit(x + 16, ry2 - 6, x + w - 16, ry2 + 52, "tab_mac_watchdog", None)
+                d.text((x + 210, ry2 + 5), trunc(d, w_msg, font("reg", 23), w - 242), font=font("reg", 23), fill=TXT if wd_warn or not mac["online"] else TXT_SEC)
+                self.hit(x + 16, ry2 - 6, x + w - 16, ry2 + 48, "tab_mac_watchdog", None)
 
-            y += sw_h + 22
+            y += sw_h + 18
 
-        # 6. Barra de Controles Rápidos por Toque (ancorada confortavelmente acima das abas)
-        ctrl_h = 122
-        if bottom_y - y >= ctrl_h + 10:
-            y = bottom_y - ctrl_h - 14
+        # 5b. Card Tendências (Sparklines: CPU %, Temp BIG °C, Latência WAN ms)
+        sp_h = 178
+        if (bottom_y - y - ctrl_reserve) >= sp_h + 14:
+            hist = data.get("hist") or {}
+            self.rrect(d, x, y, w, sp_h, r=26)
+            d.text((x + 32, y + 16), "TENDÊNCIA RECENTE (SPARKLINES)", font=font("bold", 22), fill=SKY)
+            n_pts = len(hist.get("cpu") or [])
+            pts_lbl = f"{n_pts} amostras" if n_pts > 1 else "coletando..."
+            pw_lbl = d.textlength(pts_lbl, font=font("mono", 19))
+            d.text((x + w - 32 - pw_lbl, y + 18), pts_lbl, font=font("mono", 19), fill=TXT_MUT)
+
+            sgap = 18
+            sw_s = (w - 64 - 2 * sgap) // 3
+            sy_s = y + 54
+            cur_cpu = f"{data['cpu']:.0f}%"
+            cur_tmp = f"{temps.get('BIG', 0)}°C"
+            wan_list = hist.get("wan") or [0.0]
+            cur_wan = f"{wan_list[-1]:.0f}ms" if wan_list[-1] > 0 else "--"
+
+            specs_sp = [
+                ("CPU", cur_cpu, hist.get("cpu") or [], OK, 0.0, 100.0),
+                ("TEMP BIG", cur_tmp, hist.get("temp") or [], WARN, 20.0, 85.0),
+                ("WAN DNS", cur_wan, hist.get("wan") or [], SKY, 0.0, None),
+            ]
+            for idx, (slbl, sval, sdata, scol, slo, shi) in enumerate(specs_sp):
+                sx = x + 32 + idx * (sw_s + sgap)
+                d.text((sx + 4, sy_s), slbl, font=font("bold", 18), fill=TXT_MUT)
+                vw = d.textlength(sval, font=font("mbold", 20))
+                d.text((sx + sw_s - 4 - vw, sy_s - 1), sval, font=font("mbold", 20), fill=scol)
+                self.draw_sparkline(d, sx, sy_s + 28, sw_s, 78, sdata, scol, min_v=slo, max_v=shi)
+            y += sp_h + 16
+
+        # 6. Barra de Controles Rápidos por Toque (Brilho, Eco Tela, Auto-rotação, Atualizar)
+        ctrl_h = 114
+        if bottom_y - y >= ctrl_h + 8:
+            y = bottom_y - ctrl_h - 10
             self.rrect(d, x, y, w, ctrl_h, r=26, fill=CARD_ALT, outline=BORDER, width=2)
-            cy = y + (ctrl_h - 72) // 2
+            cy = y + (ctrl_h - 68) // 2
 
             # Botões de brilho: [ - ] 35% [ + ]
-            bpct_br = int(round(100 * self.fb.brightness / 255))
-            self._touch_btn(d, x + 22, cy, 86, 72, "−", "bright", -35, bg=SURFACE)
-            lbl_br = f"Brilho {bpct_br}%"
-            f_br = font("bold", 24)
+            bpct_br = int(round(100 * self.user_brightness / 255))
+            self._touch_btn(d, x + 18, cy, 74, 68, "−", "bright", -35, bg=SURFACE, size=26)
+            lbl_br = f"{bpct_br}%"
+            f_br = font("mbold", 23)
             bw = d.textlength(lbl_br, font=f_br)
-            d.text((x + 116 + (190 - bw) / 2, cy + 20), lbl_br, font=f_br, fill=TXT)
-            self._touch_btn(d, x + 314, cy, 86, 72, "+", "bright", +35, bg=SURFACE)
+            d.text((x + 96 + (90 - bw) / 2, cy + 20), lbl_br, font=f_br, fill=TXT)
+            self._touch_btn(d, x + 190, cy, 74, 68, "+", "bright", +35, bg=SURFACE, size=26)
+
+            # Botão Eco (Proteção de tela: Dim 2m / Sleep 5m / OFF)
+            eco_labels = {"dim": "Eco: Dim 2m", "sleep": "Eco: Sleep 5m", "off": "Eco: OFF"}
+            eco_lbl = eco_labels.get(self.eco_mode, "Eco: OFF")
+            eco_on = self.eco_mode != "off"
+            self._touch_btn(
+                d, x + 282, cy, 246, 68, eco_lbl, "toggle_eco", None,
+                bg=PURPLE_BG if eco_on else SURFACE,
+                bd=PURPLE_BD if eco_on else BORDER_HI,
+                fg=PURPLE if eco_on else TXT_SEC,
+                size=22,
+            )
 
             # Botão Auto-rotação
             ar_lbl = f"Auto: {self.auto_rotate_sec}s" if self.auto_rotate else "Auto: OFF"
             ar_bg = SKY_BG if self.auto_rotate else SURFACE
             ar_bd = SKY_BD if self.auto_rotate else BORDER_HI
             ar_fg = SKY if self.auto_rotate else TXT_SEC
-            self._touch_btn(d, x + 430, cy, 260, 72, ar_lbl, "toggle_auto", None, bg=ar_bg, bd=ar_bd, fg=ar_fg)
+            self._touch_btn(d, x + 544, cy, 224, 68, ar_lbl, "toggle_auto", None, bg=ar_bg, bd=ar_bd, fg=ar_fg, size=22)
 
             # Botão Atualizar agora
-            self._touch_btn(d, x + 712, cy, w - 734, 72, "Atualizar", "refresh", None, bg=OK_BG, bd=OK_BD, fg=OK)
+            self._touch_btn(d, x + 784, cy, w - 802, 68, "Atualizar", "refresh", None, bg=OK_BG, bd=OK_BD, fg=OK, size=22)
 
     def _draw_kpi_tile(self, d, x, y, w, h, title, value, sub, color, action_tuple):
         self.rrect(d, x, y, w, h, r=26)
@@ -2181,8 +2308,31 @@ class NOCUI:
                         d.text((mx + 50, ly), wln, font=font("mono", 20), fill=TXT)
                         ly += 30
 
-        # Botão Fechar
-        self._touch_btn(d, mx + 36, my + mh - 104, mw - 72, 74, "Fechar", "close_modal", None, bg=SURFACE, bd=accent, fg=TXT, size=28)
+        # Rodapé do modal: para serviços, inclui botão de Restart Seguro em 2 toques
+        by_btn = my + mh - 104
+        if kind == "service" and payload.get("name") and payload["name"] != "fbstatus":
+            svc_nm = payload["name"]
+            half_b = (mw - 72 - 18) // 2
+            if self.confirm_restart_svc == svc_nm:
+                self._touch_btn(
+                    d, mx + 36, by_btn, half_b, 74, "Confirmar restart", "confirm_restart_svc", svc_nm,
+                    bg=BAD_BG, bd=BAD, fg=BAD, size=25,
+                )
+                self._touch_btn(
+                    d, mx + 36 + half_b + 18, by_btn, half_b, 74, "Cancelar", "cancel_restart_svc", None,
+                    bg=SURFACE, bd=BORDER_HI, fg=TXT, size=26,
+                )
+            else:
+                self._touch_btn(
+                    d, mx + 36, by_btn, half_b, 74, "Reiniciar serviço", "req_restart_svc", svc_nm,
+                    bg=WARN_BG, bd=WARN_BD, fg=WARN, size=25,
+                )
+                self._touch_btn(
+                    d, mx + 36 + half_b + 18, by_btn, half_b, 74, "Fechar", "close_modal", None,
+                    bg=SURFACE, bd=accent, fg=TXT, size=26,
+                )
+        else:
+            self._touch_btn(d, mx + 36, by_btn, mw - 72, 74, "Fechar", "close_modal", None, bg=SURFACE, bd=accent, fg=TXT, size=28)
 
     # -----------------------------------------------------------------------
     # Renderização Completa de um Frame
@@ -2285,9 +2435,20 @@ class NOCUI:
             self.detail_modal = {"kind": "node", "data": payload}
             return True
         if action == "bright":
-            self.fb.set_backlight(True, self.fb.brightness + int(payload))
-            pct = int(round(100 * self.fb.brightness / 255))
+            self.user_brightness = max(15, min(255, self.user_brightness + int(payload)))
+            self.is_dimmed = False
+            self.fb.set_backlight(True, self.user_brightness)
+            pct = int(round(100 * self.user_brightness / 255))
             self.show_toast(f"Brilho: {pct}%")
+            return True
+        if action == "toggle_eco":
+            order = ("dim", "sleep", "off")
+            idx = order.index(self.eco_mode) if self.eco_mode in order else 0
+            self.eco_mode = order[(idx + 1) % len(order)]
+            self.is_dimmed = False
+            self.fb.set_backlight(True, self.user_brightness)
+            msgs = {"dim": "Proteção: reduz brilho em 2 min", "sleep": "Proteção: apaga tela em 5 min (acorda em alerta)", "off": "Proteção de tela desativada"}
+            self.show_toast(msgs[self.eco_mode], 2.5)
             return True
         if action == "toggle_auto":
             self.auto_rotate = not self.auto_rotate
@@ -2317,12 +2478,28 @@ class NOCUI:
             self.detail_modal = {"kind": "monitor", "data": payload}
             return True
         if action == "modal_service":
+            self.confirm_restart_svc = None
             self.detail_modal = {"kind": "service", "data": payload}
             return True
+        if action == "req_restart_svc":
+            self.confirm_restart_svc = payload
+            return True
+        if action == "cancel_restart_svc":
+            self.confirm_restart_svc = None
+            return True
+        if action == "confirm_restart_svc":
+            svc_nm = payload
+            self.confirm_restart_svc = None
+            ok, msg = self.collector.restart_service(svc_nm)
+            time.sleep(0.5)
+            self.show_toast(f"Reiniciado: {svc_nm}" if ok else f"Falha ao reiniciar: {svc_nm}", 2.8)
+            # Atualiza payload do modal com novo PID/uptime após refresh
+            return ("refresh_svc_modal", svc_nm)
         if action == "modal_task":
             self.detail_modal = {"kind": "task", "data": payload}
             return True
         if action == "close_modal":
+            self.confirm_restart_svc = None
             self.detail_modal = None
             return True
         return False
@@ -2511,6 +2688,16 @@ def run_preview(out_dir):
     img.convert("RGB").save(p)
     saved.append(p)
 
+    # Prévia também do modal de detalhes de um serviço (com botão de Restart em 2 toques)
+    if data["services"]:
+        ui.active_tab = "servicos"
+        ui.confirm_restart_svc = None
+        ui.detail_modal = {"kind": "service", "data": data["services"][0]}
+        img = ui.render(data)
+        p = os.path.join(out_dir, "modal_service.png")
+        img.convert("RGB").save(p)
+        saved.append(p)
+
     # Prévia também do modal de detalhes de um monitor (se houver)
     if data["kuma"]["monitors"]:
         ui.active_tab = "saude"
@@ -2522,6 +2709,14 @@ def run_preview(out_dir):
 
     for p in saved:
         print(p)
+
+
+def _crit_signature(data):
+    pw_st = (data.get("pw") or {}).get("confirmed_state", "NORMAL")
+    pw_crit = pw_st if pw_st in ("POWER_OUTAGE", "POWER_OUTAGE_NO_NET", "LAN_DOWN") else ""
+    down_mons = frozenset(m["id"] for m in (data.get("kuma") or {}).get("monitors", []) if m.get("status") == 0)
+    down_svcs = frozenset(s["name"] for s in data.get("services", []) if not s.get("ok"))
+    return pw_crit, down_mons, down_svcs
 
 
 def main():
@@ -2537,72 +2732,132 @@ def main():
     ui = NOCUI(fb, collector)
     inp = InputReader(fb.w, fb.h)
 
-    fb.set_backlight(True, 90)
+    fb.set_backlight(True, ui.user_brightness)
     data = collector.collect(force_mac=True)
+    prev_crit = _crit_signature(data)
     fb.flush_image(ui.render(data))
     last_draw = time.time()
     last_collect = time.time()
 
     while True:
-        # Quando a tela está apagada, bloqueia até um botão ser pressionado (0% CPU)
-        timeout = 1.0 if fb.screen_on else 60.0
+        # Quando apagada em Eco Sleep, acorda a cada 15s para checar alertas críticos; em Power manual, dorme 30s
+        timeout = 1.0 if fb.screen_on else 15.0
         evts = inp.poll(timeout=timeout)
         dirty = False
         force_refresh = False
+        refresh_svc_modal = None
+        now = time.time()
 
         for ev in evts:
             kind = ev[0]
+            ui.last_interaction_ts = now
             if kind == "power":
-                fb.set_backlight(not fb.screen_on)
+                fb.set_backlight(not fb.screen_on, ui.user_brightness if not fb.screen_on else None)
+                ui.is_dimmed = False
                 if fb.screen_on:
                     force_refresh = True
                     dirty = True
             elif kind == "vol":
                 delta = ev[1] * 30
                 if not fb.screen_on and delta > 0:
-                    fb.set_backlight(True)
+                    ui.is_dimmed = False
+                    fb.set_backlight(True, ui.user_brightness)
                     force_refresh = True
                     dirty = True
                 elif fb.screen_on:
-                    fb.set_backlight(True, fb.brightness + delta)
-                    pct = int(round(100 * fb.brightness / 255))
+                    ui.user_brightness = max(15, min(255, ui.user_brightness + delta))
+                    ui.is_dimmed = False
+                    fb.set_backlight(True, ui.user_brightness)
+                    pct = int(round(100 * ui.user_brightness / 255))
                     ui.show_toast(f"Brilho: {pct}%")
                     dirty = True
-            elif fb.screen_on and kind == "tap":
-                res = ui.handle_tap(ev[1], ev[2], data)
-                try:
-                    with open("/tmp/fbstatus-last-touch.txt", "w") as tf:
-                        tf.write(f"{time.strftime('%H:%M:%S')} tap x={ev[1]} y={ev[2]} tab={ui.active_tab} res={res}\n")
-                except Exception:
-                    pass
-                if res == "refresh":
-                    force_refresh = True
+            elif fb.screen_on and kind in ("tap", "swipe"):
+                # Se a tela estava em Auto-Dim, primeiro toque restaura o brilho confortavelmente
+                if ui.is_dimmed:
+                    ui.is_dimmed = False
+                    fb.set_backlight(True, ui.user_brightness)
                     dirty = True
-                elif res:
-                    dirty = True
-            elif fb.screen_on and kind == "swipe":
-                res = ui.handle_swipe(ev[1], data)
-                try:
-                    with open("/tmp/fbstatus-last-touch.txt", "w") as tf:
-                        tf.write(f"{time.strftime('%H:%M:%S')} swipe dir={ev[1]} tab={ui.active_tab} res={res}\n")
-                except Exception:
-                    pass
-                if res:
-                    dirty = True
+                    continue
+                if kind == "tap":
+                    res = ui.handle_tap(ev[1], ev[2], data)
+                    try:
+                        with open("/tmp/fbstatus-last-touch.txt", "w") as tf:
+                            tf.write(f"{time.strftime('%H:%M:%S')} tap x={ev[1]} y={ev[2]} tab={ui.active_tab} res={res}\n")
+                    except Exception:
+                        pass
+                    if res == "refresh":
+                        force_refresh = True
+                        dirty = True
+                    elif isinstance(res, tuple) and res[0] == "refresh_svc_modal":
+                        refresh_svc_modal = res[1]
+                        force_refresh = True
+                        dirty = True
+                    elif res:
+                        dirty = True
+                else:
+                    res = ui.handle_swipe(ev[1], data)
+                    try:
+                        with open("/tmp/fbstatus-last-touch.txt", "w") as tf:
+                            tf.write(f"{time.strftime('%H:%M:%S')} swipe dir={ev[1]} tab={ui.active_tab} res={res}\n")
+                    except Exception:
+                        pass
+                    if res:
+                        dirty = True
+
+        now = time.time()
+
+        # Coleta de dados: a cada 5s com tela acesa, ou a cada 15s com tela apagada (para acordar em alerta crítico!)
+        collect_interval = 5.0 if fb.screen_on else 15.0
+        if force_refresh or (now - last_collect >= collect_interval):
+            data = collector.collect(force_mac=force_refresh)
+            last_collect = now
+            if refresh_svc_modal:
+                for s in data["services"]:
+                    if s["name"] == refresh_svc_modal:
+                        ui.detail_modal = {"kind": "service", "data": s}
+                        break
+            # Detecta NOVO alerta crítico -> acorda a tela automaticamente!
+            cur_crit = _crit_signature(data)
+            new_pw = bool(cur_crit[0]) and cur_crit[0] != prev_crit[0]
+            new_mon = bool(cur_crit[1] - prev_crit[1])
+            new_svc = bool(cur_crit[2] - prev_crit[2])
+            if new_pw or new_mon or new_svc:
+                ui.is_dimmed = False
+                ui.last_interaction_ts = now
+                fb.set_backlight(True, ui.user_brightness)
+                ui.detail_modal = None
+                if new_pw:
+                    ui.active_tab = "rede"
+                    ui.rede_view = "topology"
+                    ui.show_toast("ALERTA: Queda de luz/rede detectada!", 4.0)
+                elif new_svc:
+                    ui.active_tab = "servicos"
+                    ui.show_toast("ALERTA: Serviço local caiu!", 4.0)
+                else:
+                    ui.active_tab = "saude"
+                    ui.show_toast("ALERTA: Monitor ficou fora do ar!", 4.0)
+                dirty = True
+            prev_crit = cur_crit
+            if fb.screen_on:
+                dirty = True
+
+        # Proteção de tela (Eco Mode: Dim após 2 min, Sleep após 5 min)
+        if fb.screen_on and ui.eco_mode in ("dim", "sleep"):
+            idle = now - ui.last_interaction_ts
+            if ui.eco_mode == "sleep" and idle >= 300.0:
+                ui.is_dimmed = False
+                fb.set_backlight(False)
+                continue
+            elif idle >= 120.0 and not ui.is_dimmed and ui.user_brightness > 20:
+                ui.is_dimmed = True
+                fb.set_backlight(True, 15)
 
         if not fb.screen_on:
             continue
 
-        now = time.time()
         # Rotação automática opcional (quando ativa e sem modal aberto)
         if ui.auto_rotate and not ui.detail_modal and (now - ui.last_rotate_ts >= ui.auto_rotate_sec):
             ui.handle_swipe(+1, data)
-            dirty = True
-
-        # Atualizar dados a cada 5s (ou sob demanda)
-        if force_refresh or (now - last_collect >= 5.0):
-            data = collector.collect(force_mac=force_refresh)
-            last_collect = now
             dirty = True
 
         # Limpar toast expirado
