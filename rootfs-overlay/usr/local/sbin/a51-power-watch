@@ -37,7 +37,7 @@ EVENTS_PATH = os.path.join(DATA_DIR, "events.jsonl")
 DASH_POWER_PATH = os.environ.get("POWER_WATCH_DASH_JSON", "/srv/a51-dash/power.json")
 
 CHECK_INTERVAL = int(os.environ.get("POWER_WATCH_INTERVAL", "15"))
-PUBLIC_IP_INTERVAL = int(os.environ.get("POWER_WATCH_PUBLIC_IP_INTERVAL", "300"))
+PUBLIC_IP_INTERVAL = int(os.environ.get("POWER_WATCH_PUBLIC_IP_INTERVAL", "21600"))
 CONFIRM_DELAY = 3
 DNS_SERVERS = ("1.1.1.1", "8.8.8.8")
 DNS_FALLBACK = "9.9.9.9"
