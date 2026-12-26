@@ -325,16 +325,16 @@ async function atualizar() {
       const ban = el('pw-banner'); ban.className = 'pw-banner ' + cls;
       el('pw-state').textContent = pw.confirmed_label || pw.state_label || st;
       el('pw-state').style.color = cls === 'ok' ? 'var(--ok)' : (cls === 'warn' ? 'var(--warn)' : 'var(--bad)');
-      const pwr = pw.power || {}, rot = pw.router || {}, dns = pw.dns || {}, stats = pw.stats || {};
+      const pwr = pw.power || {}, rot = pw.router || {}, dns = pw.dns || {}, stats = pw.stats || {}, pub = pw.public_ip || {};
       el('pw-since').textContent = 'monitorando desde ' + (stats.monitoring_since || '—');
-      el('pw-detail').textContent = `Última sonda: ${pw.time || '—'} · Sinal Wi-Fi: ${rot.wifi_dbm ?? '—'} dBm`;
-      el('pw-stats').innerHTML = `<b>${stats.total_outages || 0}</b> queda(s) de luz · <b>${stats.total_net_drops || 0}</b> queda(s) internet · <b>${stats.total_battery_only || 0}</b> tomada off`;
+      el('pw-detail').textContent = `Última sonda: ${pw.time || '—'} · Sinal Wi-Fi: ${rot.wifi_dbm ?? '—'} dBm` + (pub.ip ? ` · IP WAN: ${pub.ip}` : '');
+      el('pw-stats').innerHTML = `<b>${stats.total_outages || 0}</b> queda(s) de luz · <b>${stats.total_net_drops || 0}</b> queda(s) internet · <b>${stats.total_ip_changes || 0}</b> troca(s) IP WAN`;
 
       const dnsTargets = Object.entries(dns.targets || {}).map(([ip, v]) => `${ip}: ${v.ok ? (v.ms + ' ms') : 'OFF'}`).join(' · ');
       el('pw-sigs').innerHTML = [
         `<div class="pw-sig"><div class="k">1. Alimentação</div><div class="v" style="color:${pwr.on_battery ? 'var(--bad)' : 'var(--ok)'}">${pwr.on_battery ? 'MODO BATERIA' : 'TOMADA AC ON'}</div><div class="s">Bat ${pwr.bat_pct ?? '—'}% · ${pwr.bat_status || '—'} · ${(pwr.bat_volt_mv ? (pwr.bat_volt_mv/1000).toFixed(2)+'V' : '')}</div></div>`,
         `<div class="pw-sig"><div class="k">2. Roteador Local</div><div class="v" style="color:${rot.ok ? 'var(--ok)' : 'var(--bad)'}">${rot.ok ? ('ONLINE · ' + rot.ms + ' ms') : 'SEM RESPOSTA'}</div><div class="s">Gateway ${rot.ip || '—'} (${rot.iface || 'wlan0'})</div></div>`,
-        `<div class="pw-sig"><div class="k">3. DNS Externo</div><div class="v" style="color:${dns.ok ? 'var(--ok)' : 'var(--bad)'}">${dns.ok ? 'INTERNET OK' : 'SEM INTERNET'}</div><div class="s">${dnsTargets || '1.1.1.1 / 8.8.8.8'}</div></div>`,
+        `<div class="pw-sig"><div class="k">3. DNS Externo / WAN</div><div class="v" style="color:${dns.ok ? 'var(--ok)' : 'var(--bad)'}">${dns.ok ? (pub.ip || 'INTERNET OK') : 'SEM INTERNET'}</div><div class="s">${dnsTargets || '1.1.1.1 / 8.8.8.8'}</div></div>`,
       ].join('');
 
       const nodes = [{ name: 'Roteador LAN', ip: rot.ip, ok: rot.ok, ms: rot.ms, role: 'Gateway padrão' }, ...(pw.lan_nodes || [])];
@@ -346,12 +346,13 @@ async function atualizar() {
       if (!evs.length) {
         el('pw-events').innerHTML = '<div class="sub" style="padding:8px 0">Nenhuma queda de luz ou rede registrada até o momento.</div>';
       } else {
-        const lbls = { POWER_OUTAGE: ['Queda de Luz', 'bad'], POWER_OUTAGE_NO_NET: ['Queda Luz/Net', 'bad'], BATTERY_ONLY: ['Tomada Off', 'warn'], INTERNET_DOWN: ['Sem Internet', 'warn'], LAN_DOWN: ['LAN Off', 'bad'] };
-        el('pw-events').innerHTML = `<table class="pw-table"><thead><tr><th>Tipo</th><th>Início</th><th>Fim</th><th>Duração</th><th>Bateria</th><th>Roteador / DNS</th></tr></thead><tbody>` +
+        const lbls = { POWER_OUTAGE: ['Queda de Luz', 'bad'], POWER_OUTAGE_NO_NET: ['Queda Luz/Net', 'bad'], BATTERY_ONLY: ['Tomada Off', 'warn'], INTERNET_DOWN: ['Sem Internet', 'warn'], LAN_DOWN: ['LAN Off', 'bad'], PUBLIC_IP_CHANGED: ['IP WAN', 'ok'] };
+        el('pw-events').innerHTML = `<table class="pw-table"><thead><tr><th>Tipo</th><th>Início</th><th>Fim</th><th>Duração</th><th>Bateria</th><th>Detalhes</th></tr></thead><tbody>` +
           evs.slice(0, 15).map(e => {
             const [lb, pc] = lbls[e.type] || [e.type, 'warn'];
             const bEnd = e.bat_end_pct ?? e.bat_current_pct ?? '?';
-            return `<tr><td><span class="pill ${pc}">${lb}</span></td><td>${e.start_time || '—'}</td><td>${e.end_time || 'em andamento'}</td><td>${e.duration_s != null ? dur(e.duration_s) : '—'}</td><td>${e.bat_start_pct ?? '?'}% → ${bEnd}%</td><td>Rot: ${e.router_ok ? 'OK' : 'OFF'} · DNS: ${e.dns_ok ? 'OK' : 'OFF'}</td></tr>`;
+            const det = e.type === 'PUBLIC_IP_CHANGED' ? `${e.old_ip || '?'} → <b>${e.new_ip || '?'}</b>` : `Rot: ${e.router_ok ? 'OK' : 'OFF'} · DNS: ${e.dns_ok ? 'OK' : 'OFF'}`;
+            return `<tr><td><span class="pill ${pc}">${lb}</span></td><td>${e.start_time || '—'}</td><td>${e.end_time || 'em andamento'}</td><td>${e.duration_s != null ? dur(e.duration_s) : '—'}</td><td>${e.bat_start_pct ?? '?'}% → ${bEnd}%</td><td>${det}</td></tr>`;
           }).join('') + '</tbody></table>';
       }
     }

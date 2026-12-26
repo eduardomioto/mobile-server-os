@@ -1144,8 +1144,10 @@ class NOCUI:
         d.text((x + 32, y + 24), "REDE & ACESSO", font=font("bold", 26), fill=SKY)
 
         ny = y + 74
+        pub_ip = ((data.get("pw") or {}).get("public_ip") or {}).get("ip") or ""
+        wan_part = f"  •  WAN {pub_ip}" if pub_ip else ""
         rows_net = [
-            ("Wi-Fi", f"{net['ssid']}  •  {net['wlan_ip']}", OK if net["wlan_ip"] != "Sem IP" else WARN),
+            ("Wi-Fi / WAN", f"{net['ssid']}  •  {net['wlan_ip']}{wan_part}", OK if net["wlan_ip"] != "Sem IP" else WARN),
             ("Admin LAN", "https://admin.local.amazingfood.ai", TXT),
             ("Tailscale / SSH", f"{net['tailscale_ip'] or net['usb_ip']}  •  ssh server@{net['wlan_ip']}", TXT_SEC),
         ]
@@ -1553,12 +1555,17 @@ class NOCUI:
             nx = x + 24 + i * (cw3 + cg)
             self._draw_topo_node(d, nx, cy2, cw3, 134, cn["name"], cn["sub"], cn["ok"], cn["ms"], cn, compact=True)
 
-        # Gateway DNS Externo (1.1.1.1 / 8.8.8.8) dentro da base da Nuvem
+        # Gateway DNS Externo (1.1.1.1 / 8.8.8.8) + IP Público WAN dentro da base da Nuvem
         gy = cy2 + 150
         gh = 114
         dns_ok = bool(dns.get("ok", True))
+        pub_ip = (pw.get("public_ip") or {}).get("ip") or ""
         self.rrect(d, x + 24, gy, w - 48, gh, r=18, fill=OK_BG if dns_ok else BAD_BG, outline=OK_BD if dns_ok else BAD_BD, width=2)
         d.text((x + 46, gy + 14), "DNS EXTERNO / SAÍDA INTERNET", font=font("bold", 21), fill=OK if dns_ok else BAD)
+        if pub_ip:
+            wan_ip_s = f"IP WAN: {pub_ip}"
+            wiw = d.textlength(wan_ip_s, font=font("mbold", 21))
+            d.text((x + w - 46 - wiw, gy + 14), wan_ip_s, font=font("mbold", 21), fill=SKY)
 
         t1 = dns_targets.get("1.1.1.1") or {"ok": dns_ok, "ms": None}
         t2 = dns_targets.get("8.8.8.8") or {"ok": dns_ok, "ms": None}
@@ -1569,12 +1576,12 @@ class NOCUI:
         d.text((x + w - 46 - t2w, gy + 54), t2_s, font=font("mono", 22), fill=OK if t2.get("ok") else BAD)
 
         self.hit(x + 24, gy, x + w - 24, gy + gh, "modal_node", {
-            "name": "DNS Externo (Internet)",
-            "ip": "1.1.1.1 / 8.8.8.8",
+            "name": "DNS Externo / IP Público WAN",
+            "ip": pub_ip or "1.1.1.1 / 8.8.8.8",
             "ok": dns_ok,
             "ms": min(dns_ok_ms) if dns_ok_ms else None,
-            "role": "Validação contínua de saída para Internet",
-            "detail": f"{t1_s}  |  {t2_s}",
+            "role": "Validação de Internet e detecção de troca de IP público",
+            "detail": f"{t1_s}  |  {t2_s}" + (f"  |  IP WAN desde {fmt_br_dt((pw.get('public_ip') or {}).get('since'))}" if pub_ip else ""),
         })
 
         # === LINK VERTICAL WAN (Nuvem ↔ Roteador) ===
@@ -1713,13 +1720,16 @@ class NOCUI:
             ey = log_y + 84
             for ev in events[:2]:
                 etype = ev.get("type", "")
-                efg = BAD if "OUTAGE" in etype or etype == "LAN_DOWN" else WARN
-                ebg = BAD_BG if efg == BAD else WARN_BG
-                elbl = {"POWER_OUTAGE": "QUEDA LUZ", "POWER_OUTAGE_NO_NET": "QUEDA LUZ", "BATTERY_ONLY": "TOMADA OFF", "INTERNET_DOWN": "SEM NET", "LAN_DOWN": "LAN OFF"}.get(etype, etype)
+                efg = SKY if etype == "PUBLIC_IP_CHANGED" else (BAD if "OUTAGE" in etype or etype == "LAN_DOWN" else WARN)
+                ebg = SKY_BG if efg == SKY else (BAD_BG if efg == BAD else WARN_BG)
+                elbl = {"POWER_OUTAGE": "QUEDA LUZ", "POWER_OUTAGE_NO_NET": "QUEDA LUZ", "BATTERY_ONLY": "TOMADA OFF", "INTERNET_DOWN": "SEM NET", "LAN_DOWN": "LAN OFF", "PUBLIC_IP_CHANGED": "NOVO IP"}.get(etype, etype)
                 self.pill(d, x + 26, ey, elbl, efg, ebg, efg, size=18, px=12, py=5)
                 st_t = fmt_br_dt(ev.get("start_time"))
-                dur_t = fmt_duration(ev.get("duration_s")) if ev.get("duration_s") is not None else "em andamento"
-                desc = f"{st_t} ({dur_t})  •  Bat {ev.get('bat_start_pct', '?')}%→{ev.get('bat_end_pct', ev.get('bat_current_pct', '?'))}%"
+                if etype == "PUBLIC_IP_CHANGED":
+                    desc = f"{st_t}  •  {ev.get('old_ip', '?')} → {ev.get('new_ip', '?')}"
+                else:
+                    dur_t = fmt_duration(ev.get("duration_s")) if ev.get("duration_s") is not None else "em andamento"
+                    desc = f"{st_t} ({dur_t})  •  Bat {ev.get('bat_start_pct', '?')}%→{ev.get('bat_end_pct', ev.get('bat_current_pct', '?'))}%"
                 d.text((x + 206, ey + 5), trunc(d, desc, font("mono", 21), w - 236), font=font("mono", 21), fill=TXT)
                 ey += 48
             self.hit(x, log_y + 76, x + w, log_y + log_h, "rede_view", "power_log")
@@ -1862,30 +1872,38 @@ class NOCUI:
 
         for ev in page_items:
             etype = ev.get("type", "")
+            is_ip = etype == "PUBLIC_IP_CHANGED"
             is_crit = etype in ("POWER_OUTAGE", "POWER_OUTAGE_NO_NET", "LAN_DOWN")
-            fg = BAD if is_crit else WARN
-            bg = BAD_BG if is_crit else WARN_BG
-            bd = BAD_BD if is_crit else WARN_BD
-            elbl = {"POWER_OUTAGE": "QUEDA DE LUZ", "POWER_OUTAGE_NO_NET": "QUEDA LUZ/NET", "BATTERY_ONLY": "TOMADA OFF", "INTERNET_DOWN": "SEM INTERNET", "LAN_DOWN": "LAN OFFLINE"}.get(etype, etype)
+            fg = SKY if is_ip else (BAD if is_crit else WARN)
+            bg = SKY_BG if is_ip else (BAD_BG if is_crit else WARN_BG)
+            bd = SKY_BD if is_ip else (BAD_BD if is_crit else WARN_BD)
+            elbl = {"POWER_OUTAGE": "QUEDA DE LUZ", "POWER_OUTAGE_NO_NET": "QUEDA LUZ/NET", "BATTERY_ONLY": "TOMADA OFF", "INTERNET_DOWN": "SEM INTERNET", "LAN_DOWN": "LAN OFFLINE", "PUBLIC_IP_CHANGED": "IP PÚBLICO"}.get(etype, etype)
 
             self.rrect(d, x, y, w, row_h, r=20, fill=bg, outline=bd, width=2)
             self.pill(d, x + 22, y + 18, elbl, fg, CARD, bd, size=20, px=14, py=5)
 
-            is_open = ev.get("phase") == "start"
-            dur_s = fmt_duration(ev.get("duration_s")) if ev.get("duration_s") is not None else "em andamento"
-            dur_txt = f"EM ANDAMENTO ({dur_s})" if is_open else f"Duração: {dur_s}"
-            dw = d.textlength(dur_txt, font=font("mbold", 21))
-            d.text((x + w - 24 - dw, y + 23), dur_txt, font=font("mbold", 21), fill=fg if is_open else TXT)
+            if is_ip:
+                st_t = fmt_br_dt(ev.get("start_time"))
+                dw = d.textlength(st_t, font=font("mbold", 21))
+                d.text((x + w - 24 - dw, y + 23), st_t, font=font("mbold", 21), fill=TXT)
+                d.text((x + 22, y + 66), f"Novo IP WAN: {ev.get('new_ip', '?')}   (anterior: {ev.get('old_ip', '?')})", font=font("mono", 20), fill=TXT)
+                d.text((x + 22, y + 96), "Verifique regras de firewall por IP (ex.: Contabo VPS 01)", font=font("reg", 20), fill=TXT_SEC)
+            else:
+                is_open = ev.get("phase") == "start"
+                dur_s = fmt_duration(ev.get("duration_s")) if ev.get("duration_s") is not None else "em andamento"
+                dur_txt = f"EM ANDAMENTO ({dur_s})" if is_open else f"Duração: {dur_s}"
+                dw = d.textlength(dur_txt, font=font("mbold", 21))
+                d.text((x + w - 24 - dw, y + 23), dur_txt, font=font("mbold", 21), fill=fg if is_open else TXT)
 
-            st_t = fmt_br_dt(ev.get("start_time"))
-            en_t = fmt_br_dt(ev.get("end_time")) if not is_open else "em andamento"
-            d.text((x + 22, y + 66), f"Início: {st_t}   →   Fim: {en_t}", font=font("mono", 20), fill=TXT)
+                st_t = fmt_br_dt(ev.get("start_time"))
+                en_t = fmt_br_dt(ev.get("end_time")) if not is_open else "em andamento"
+                d.text((x + 22, y + 66), f"Início: {st_t}   →   Fim: {en_t}", font=font("mono", 20), fill=TXT)
 
-            b0 = ev.get("bat_start_pct", "?")
-            b1 = ev.get("bat_end_pct", ev.get("bat_current_pct", "?"))
-            rot_s = "OK" if ev.get("router_ok") else "OFF"
-            dns_s = "OK" if ev.get("dns_ok") else "OFF"
-            d.text((x + 22, y + 96), f"Bateria: {b0}% → {b1}%   •   Roteador: {rot_s}   •   DNS externo: {dns_s}", font=font("reg", 20), fill=TXT_SEC)
+                b0 = ev.get("bat_start_pct", "?")
+                b1 = ev.get("bat_end_pct", ev.get("bat_current_pct", "?"))
+                rot_s = "OK" if ev.get("router_ok") else "OFF"
+                dns_s = "OK" if ev.get("dns_ok") else "OFF"
+                d.text((x + 22, y + 96), f"Bateria: {b0}% → {b1}%   •   Roteador: {rot_s}   •   DNS externo: {dns_s}", font=font("reg", 20), fill=TXT_SEC)
             y += row_h + row_gap
 
         if total_pages > 1:
